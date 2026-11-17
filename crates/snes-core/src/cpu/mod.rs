@@ -767,8 +767,133 @@ impl Cpu {
                 7
             }
 
-            // Fallback para opcodes desconhecidos: consome 2 ciclos e não trava o emulador
-            _ => 2,
+            // Shifting / Rotating
+            0x0A => { // ASL A
+                if m_8 {
+                    let a = (self.regs.a & 0xFF) as u8;
+                    self.regs.set_flag(flags::C, (a & 0x80) != 0);
+                    let res = a << 1;
+                    self.regs.a = (self.regs.a & 0xFF00) | (res as u16);
+                    self.regs.set_nz_8(res);
+                } else {
+                    self.regs.set_flag(flags::C, (self.regs.a & 0x8000) != 0);
+                    self.regs.a <<= 1;
+                    self.regs.set_nz_16(self.regs.a);
+                }
+                2
+            }
+            0x06 => op_at!(self, bus, addr_dp, op_asl, 5),
+            0x16 => op_at!(self, bus, addr_dp_x, op_asl, 6),
+            0x0E => op_at!(self, bus, addr_abs, op_asl, 6),
+            0x1E => op_at!(self, bus, addr_abs_x, op_asl, 7),
+
+            0x4A => { // LSR A
+                if m_8 {
+                    let a = (self.regs.a & 0xFF) as u8;
+                    self.regs.set_flag(flags::C, (a & 0x01) != 0);
+                    let res = a >> 1;
+                    self.regs.a = (self.regs.a & 0xFF00) | (res as u16);
+                    self.regs.set_nz_8(res);
+                } else {
+                    self.regs.set_flag(flags::C, (self.regs.a & 0x01) != 0);
+                    self.regs.a >>= 1;
+                    self.regs.set_nz_16(self.regs.a);
+                }
+                2
+            }
+            0x46 => op_at!(self, bus, addr_dp, op_lsr, 5),
+            0x56 => op_at!(self, bus, addr_dp_x, op_lsr, 6),
+            0x4E => op_at!(self, bus, addr_abs, op_lsr, 6),
+            0x5E => op_at!(self, bus, addr_abs_x, op_lsr, 7),
+
+            0x2A => { // ROL A
+                let c = if self.regs.get_flag(flags::C) { 1 } else { 0 };
+                if m_8 {
+                    let a = (self.regs.a & 0xFF) as u8;
+                    self.regs.set_flag(flags::C, (a & 0x80) != 0);
+                    let res = (a << 1) | c;
+                    self.regs.a = (self.regs.a & 0xFF00) | (res as u16);
+                    self.regs.set_nz_8(res);
+                } else {
+                    self.regs.set_flag(flags::C, (self.regs.a & 0x8000) != 0);
+                    self.regs.a = (self.regs.a << 1) | (c as u16);
+                    self.regs.set_nz_16(self.regs.a);
+                }
+                2
+            }
+            0x26 => op_at!(self, bus, addr_dp, op_rol, 5),
+            0x36 => op_at!(self, bus, addr_dp_x, op_rol, 6),
+            0x2E => op_at!(self, bus, addr_abs, op_rol, 6),
+            0x3E => op_at!(self, bus, addr_abs_x, op_rol, 7),
+
+            0x6A => { // ROR A
+                if m_8 {
+                    let c = if self.regs.get_flag(flags::C) { 0x80 } else { 0 };
+                    let a = (self.regs.a & 0xFF) as u8;
+                    self.regs.set_flag(flags::C, (a & 0x01) != 0);
+                    let res = (a >> 1) | c;
+                    self.regs.a = (self.regs.a & 0xFF00) | (res as u16);
+                    self.regs.set_nz_8(res);
+                } else {
+                    let c = if self.regs.get_flag(flags::C) { 0x8000 } else { 0 };
+                    self.regs.set_flag(flags::C, (self.regs.a & 0x01) != 0);
+                    self.regs.a = (self.regs.a >> 1) | c;
+                    self.regs.set_nz_16(self.regs.a);
+                }
+                2
+            }
+            0x66 => op_at!(self, bus, addr_dp, op_ror, 5),
+            0x76 => op_at!(self, bus, addr_dp_x, op_ror, 6),
+            0x6E => op_at!(self, bus, addr_abs, op_ror, 6),
+            0x7E => op_at!(self, bus, addr_abs_x, op_ror, 7),
+
+            // Incs & Decs na memória
+            0xE6 => op_at!(self, bus, addr_dp, op_inc, 5),
+            0xF6 => op_at!(self, bus, addr_dp_x, op_inc, 6),
+            0xEE => op_at!(self, bus, addr_abs, op_inc, 6),
+            0xFE => op_at!(self, bus, addr_abs_x, op_inc, 7),
+
+            0xC6 => op_at!(self, bus, addr_dp, op_dec, 5),
+            0xD6 => op_at!(self, bus, addr_dp_x, op_dec, 6),
+            0xCE => op_at!(self, bus, addr_abs, op_dec, 6),
+            0xDE => op_at!(self, bus, addr_abs_x, op_dec, 7),
+
+            // TSB & TRB
+            0x04 => op_at!(self, bus, addr_dp, op_tsb, 5),
+            0x0C => op_at!(self, bus, addr_abs, op_tsb, 6),
+            0x14 => op_at!(self, bus, addr_dp, op_trb, 5),
+            0x1C => op_at!(self, bus, addr_abs, op_trb, 6),
+
+            // Stack relative / PEI / PER
+            0xD4 => { // PEI (dp)
+                let (b, a) = self.addr_dp(bus);
+                let val = bus.read_u16(b, a);
+                self.push_u16(bus, val);
+                6
+            }
+            0x62 => { // PER (PC relative)
+                let off = self.fetch_u16(bus);
+                let target = self.regs.pc.wrapping_add(off);
+                self.push_u16(bus, target);
+                6
+            }
+            0xFC => { // JSR (abs, X)
+                let p = self.fetch_u16(bus).wrapping_add(self.regs.x);
+                let r = self.regs.pc.wrapping_sub(1);
+                self.push_u16(bus, r);
+                self.regs.pc = bus.read_u16(self.regs.pbr, p);
+                8
+            }
+
+            // Fallback com avanço exato de bytes para opcodes não implementados:
+            // NUNCA desalinha a leitura de instruções da CPU!
+            _ => {
+                let extra = self.opcode_operand_len(op);
+                for _ in 0..extra {
+                    let _ = self.fetch_u8(bus);
+                }
+                2
+            }
         }
     }
 
@@ -1006,5 +1131,175 @@ impl Cpu {
             self.regs.set_nz_16(self.regs.a);
         }
         cyc
+    }
+
+    fn op_asl(&mut self, bus: &mut Bus, (b, a): (u8, u16), cyc: u32) -> u32 {
+        if self.regs.is_m_8bit() {
+            let v = bus.read_u8(b, a);
+            self.regs.set_flag(flags::C, (v & 0x80) != 0);
+            let res = v << 1;
+            self.regs.set_nz_8(res);
+            bus.write_u8(b, a, res);
+        } else {
+            let v = bus.read_u16(b, a);
+            self.regs.set_flag(flags::C, (v & 0x8000) != 0);
+            let res = v << 1;
+            self.regs.set_nz_16(res);
+            bus.write_u16(b, a, res);
+        }
+        cyc
+    }
+
+    fn op_lsr(&mut self, bus: &mut Bus, (b, a): (u8, u16), cyc: u32) -> u32 {
+        if self.regs.is_m_8bit() {
+            let v = bus.read_u8(b, a);
+            self.regs.set_flag(flags::C, (v & 0x01) != 0);
+            let res = v >> 1;
+            self.regs.set_nz_8(res);
+            bus.write_u8(b, a, res);
+        } else {
+            let v = bus.read_u16(b, a);
+            self.regs.set_flag(flags::C, (v & 0x01) != 0);
+            let res = v >> 1;
+            self.regs.set_nz_16(res);
+            bus.write_u16(b, a, res);
+        }
+        cyc
+    }
+
+    fn op_rol(&mut self, bus: &mut Bus, (b, a): (u8, u16), cyc: u32) -> u32 {
+        let c = if self.regs.get_flag(flags::C) { 1 } else { 0 };
+        if self.regs.is_m_8bit() {
+            let v = bus.read_u8(b, a);
+            self.regs.set_flag(flags::C, (v & 0x80) != 0);
+            let res = (v << 1) | c;
+            self.regs.set_nz_8(res);
+            bus.write_u8(b, a, res);
+        } else {
+            let v = bus.read_u16(b, a);
+            self.regs.set_flag(flags::C, (v & 0x8000) != 0);
+            let res = (v << 1) | (c as u16);
+            self.regs.set_nz_16(res);
+            bus.write_u16(b, a, res);
+        }
+        cyc
+    }
+
+    fn op_ror(&mut self, bus: &mut Bus, (b, a): (u8, u16), cyc: u32) -> u32 {
+        if self.regs.is_m_8bit() {
+            let c = if self.regs.get_flag(flags::C) { 0x80 } else { 0 };
+            let v = bus.read_u8(b, a);
+            self.regs.set_flag(flags::C, (v & 0x01) != 0);
+            let res = (v >> 1) | c;
+            self.regs.set_nz_8(res);
+            bus.write_u8(b, a, res);
+        } else {
+            let c = if self.regs.get_flag(flags::C) { 0x8000 } else { 0 };
+            let v = bus.read_u16(b, a);
+            self.regs.set_flag(flags::C, (v & 0x01) != 0);
+            let res = (v >> 1) | c;
+            self.regs.set_nz_16(res);
+            bus.write_u16(b, a, res);
+        }
+        cyc
+    }
+
+    fn op_inc(&mut self, bus: &mut Bus, (b, a): (u8, u16), cyc: u32) -> u32 {
+        if self.regs.is_m_8bit() {
+            let v = bus.read_u8(b, a).wrapping_add(1);
+            self.regs.set_nz_8(v);
+            bus.write_u8(b, a, v);
+        } else {
+            let v = bus.read_u16(b, a).wrapping_add(1);
+            self.regs.set_nz_16(v);
+            bus.write_u16(b, a, v);
+        }
+        cyc
+    }
+
+    fn op_dec(&mut self, bus: &mut Bus, (b, a): (u8, u16), cyc: u32) -> u32 {
+        if self.regs.is_m_8bit() {
+            let v = bus.read_u8(b, a).wrapping_sub(1);
+            self.regs.set_nz_8(v);
+            bus.write_u8(b, a, v);
+        } else {
+            let v = bus.read_u16(b, a).wrapping_sub(1);
+            self.regs.set_nz_16(v);
+            bus.write_u16(b, a, v);
+        }
+        cyc
+    }
+
+    fn op_tsb(&mut self, bus: &mut Bus, (b, a): (u8, u16), cyc: u32) -> u32 {
+        if self.regs.is_m_8bit() {
+            let mem = bus.read_u8(b, a);
+            let acc = (self.regs.a & 0xFF) as u8;
+            self.regs.set_flag(flags::Z, (acc & mem) == 0);
+            bus.write_u8(b, a, mem | acc);
+        } else {
+            let mem = bus.read_u16(b, a);
+            self.regs.set_flag(flags::Z, (self.regs.a & mem) == 0);
+            bus.write_u16(b, a, mem | self.regs.a);
+        }
+        cyc
+    }
+
+    fn op_trb(&mut self, bus: &mut Bus, (b, a): (u8, u16), cyc: u32) -> u32 {
+        if self.regs.is_m_8bit() {
+            let mem = bus.read_u8(b, a);
+            let acc = (self.regs.a & 0xFF) as u8;
+            self.regs.set_flag(flags::Z, (acc & mem) == 0);
+            bus.write_u8(b, a, mem & !acc);
+        } else {
+            let mem = bus.read_u16(b, a);
+            self.regs.set_flag(flags::Z, (self.regs.a & mem) == 0);
+            bus.write_u16(b, a, mem & !self.regs.a);
+        }
+        cyc
+    }
+
+    /// Retorna o número de bytes de operando para qualquer opcode da 65c816.
+    /// Isso garante que instruções desconhecidas nunca desalinhem o PC.
+    fn opcode_operand_len(&self, op: u8) -> usize {
+        let m_8 = self.regs.is_m_8bit();
+        let x_8 = self.regs.is_x_8bit();
+
+        match op {
+            // Instruções de 1 byte total (0 operandos):
+            0x18 | 0x38 | 0x58 | 0x78 | 0xB8 | 0xD8 | 0xF8 | // Flags (CLC, SEC, CLI, SEI, etc)
+            0x08 | 0x28 | 0x48 | 0x68 | 0x8B | 0xAB | 0x0B | 0x2B | 0x4B | 0xDA | 0xFA | 0x5A | 0x7A | // Stack (PHP, PLP, etc)
+            0xAA | 0x8A | 0xA8 | 0x98 | 0xBA | 0x9A | 0xBB | 0x9B | 0x5B | 0x7B | 0x1B | 0x3B | // Transfers (TAX, TXA, etc)
+            0x1A | 0x3A | 0xE8 | 0xC8 | 0xCA | 0x88 | // Incs/Decs (INA, DEA, INX, INY, DEX, DEY)
+            0xEA | 0xCB | 0xDB | 0xFB | 0x60 | 0x6B | 0x40 | // NOP, WAI, STP, XCE, RTS, RTL, RTI
+            0x0A | 0x4A | 0x2A | 0x6A => 0, // ASL A, LSR A, ROL A, ROR A
+
+            // Imediatos com tamanho dependente de M (A/Memória):
+            0xA9 | 0xC9 | 0x69 | 0xE9 | 0x29 | 0x09 | 0x49 | 0x89 => {
+                if m_8 { 1 } else { 2 }
+            }
+
+            // Imediatos com tamanho dependente de X (Registradores X/Y):
+            0xA2 | 0xE0 | 0xC0 | 0xA0 => {
+                if x_8 { 1 } else { 2 }
+            }
+
+            // Endereçamento Longo (24-bit: 3 bytes totais -> 2 de operando + 1 banco = 3 operandos):
+            0x5C | 0x22 | 0xAF | 0xBF | 0x8F | 0x9F | 0xCF | 0xEF | 0x6F | 0x0F | 0x2F | 0x4F | 0x07 | 0x27 | 0x47 | 0x67 | 0x87 | 0xA7 | 0xC7 | 0xE7 => 3,
+
+            // Move block (MVN, MVP): 2 bytes de operandos (src, dst)
+            0x54 | 0x44 => 2,
+
+            // Absoluto ou 16-bit branch/jump (2 bytes de operando):
+            0x4C | 0x6C | 0x7C | 0xDC | 0x20 | 0xFC | 0x82 | 0xF4 | 0x62 |
+            0xAD | 0xBD | 0xB9 | 0x8D | 0x9D | 0x99 | 0x9C | 0x9E |
+            0xAE | 0xBE | 0x8E | 0xAC | 0xBC | 0x8C | 0xCD | 0xDD |
+            0xD9 | 0xEC | 0xCC | 0x6D | 0x7D | 0x79 | 0xED | 0xFD |
+            0xF9 | 0x2D | 0x3D | 0x39 | 0x0D | 0x1D | 0x19 | 0x4D |
+            0x5D | 0x59 | 0x2C | 0x0C | 0x1C | 0x0E | 0x1E | 0x4E |
+            0x5E | 0x2E | 0x3E | 0x6E | 0x7E | 0xEE | 0xFE | 0xCE | 0xDE => 2,
+
+            // Quase todo o restante é DP / Stack Relative / Branch 8-bit (1 byte de operando):
+            _ => 1,
+        }
     }
 }

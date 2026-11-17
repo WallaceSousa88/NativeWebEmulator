@@ -202,71 +202,53 @@ export class WebGL2Renderer {
   public renderFrame(pixelView: ArrayBufferView, timeSec: number): void {
     const gl = this.gl;
 
-    // Garante que o canvas tem tamanho correto no DOM
-    const canvas = gl.canvas as HTMLCanvasElement;
-    const displayW = canvas.clientWidth || canvas.width;
-    const displayH = canvas.clientHeight || canvas.height;
-    if (canvas.width !== displayW || canvas.height !== displayH) {
-      canvas.width = displayW;
-      canvas.height = displayH;
-    }
+    try {
+      // Garante que o canvas tem tamanho correto no DOM
+      const canvas = gl.canvas as HTMLCanvasElement;
+      const displayW = canvas.clientWidth;
+      const displayH = canvas.clientHeight;
+      if (displayW > 0 && displayH > 0 && (canvas.width !== displayW || canvas.height !== displayH)) {
+        canvas.width = displayW;
+        canvas.height = displayH;
+      }
 
-    // Viewport cobre todo o canvas
-    gl.viewport(0, 0, canvas.width, canvas.height);
+      // Viewport cobre todo o canvas
+      gl.viewport(0, 0, canvas.width, canvas.height);
 
-    // 1. Upload Texture
-    // IMPORTANTE: Se o buffer vem de WebAssembly.Memory com COOP/COEP headers ativos,
-    // ele pode ser um SharedArrayBuffer. Chrome/Firefox ≥ 92 aceitam SAB em texImage2D,
-    // mas para garantir compatibilidade máxima, fazemos uma cópia explícita.
-    let uploadBuffer: Uint8Array;
-    if (pixelView instanceof Uint8Array) {
-      // Verifica se é SAB (SharedArrayBuffer) — se sim, faz cópia
-      if (pixelView.buffer instanceof SharedArrayBuffer) {
-        uploadBuffer = new Uint8Array(pixelView);
+      // 1. Upload Texture
+      // Se for SharedArrayBuffer, precisa de cópia para texSubImage2D em alguns navegadores
+      const isShared = typeof SharedArrayBuffer !== 'undefined' && pixelView.buffer instanceof SharedArrayBuffer;
+      let uploadBuffer: Uint8Array;
+      if (pixelView instanceof Uint8Array) {
+        uploadBuffer = isShared ? new Uint8Array(pixelView) : pixelView;
       } else {
-        uploadBuffer = pixelView;
+        uploadBuffer = new Uint8Array(pixelView.buffer, pixelView.byteOffset, pixelView.byteLength);
       }
-    } else {
-      // Converte qualquer ArrayBufferView para Uint8Array
-      uploadBuffer = new Uint8Array(pixelView.buffer, pixelView.byteOffset, pixelView.byteLength);
-    }
 
-    gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    gl.texSubImage2D(
-      gl.TEXTURE_2D,
-      0,       // mip level
-      0, 0,    // x, y offset
-      this.width,
-      this.height,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      uploadBuffer
-    );
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      gl.texSubImage2D(
+        gl.TEXTURE_2D,
+        0,       // mip level
+        0, 0,    // x, y offset
+        this.width,
+        this.height,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        uploadBuffer
+      );
 
-    // Checa erros de upload de textura
-    if (import.meta.env.DEV) {
-      const texErr = gl.getError();
-      if (texErr !== gl.NO_ERROR) {
-        console.error(`[WebGL2] texSubImage2D erro: 0x${texErr.toString(16)} | buffer.byteLength=${uploadBuffer.byteLength}`);
-      }
-    }
+      // 2. Set Uniforms + Draw
+      gl.useProgram(this.program);
+      gl.uniform2f(this.uResolutionLoc, canvas.width, canvas.height);
+      gl.uniform2f(this.uTextureSizeLoc, this.width, this.height);
+      gl.uniform1i(this.uCrtEnabledLoc, this.crtEnabled ? 1 : 0);
+      gl.uniform1f(this.uTimeLoc, timeSec);
 
-    // 2. Set Uniforms + Draw
-    gl.useProgram(this.program);
-    gl.uniform2f(this.uResolutionLoc, canvas.width, canvas.height);
-    gl.uniform2f(this.uTextureSizeLoc, this.width, this.height);
-    gl.uniform1i(this.uCrtEnabledLoc, this.crtEnabled ? 1 : 0);
-    gl.uniform1f(this.uTimeLoc, timeSec);
-
-    // 3. Draw full-screen quad
-    gl.bindVertexArray(this.vao);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-    if (import.meta.env.DEV) {
-      const drawErr = gl.getError();
-      if (drawErr !== gl.NO_ERROR) {
-        console.error(`[WebGL2] drawArrays erro: 0x${drawErr.toString(16)}`);
-      }
+      // 3. Draw full-screen quad
+      gl.bindVertexArray(this.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    } catch (err) {
+      console.error('[WebGL2Renderer] Erro durante renderFrame:', err);
     }
   }
 }

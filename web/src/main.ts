@@ -4,6 +4,7 @@ import { SnesHost } from './core/SnesHost';
 import { WebGL2Renderer } from './renderer/WebGL2Renderer';
 import { AudioController } from './audio/AudioController';
 import { InputManager } from './input/InputManager';
+import { createSnesDemoRom } from './core/DemoRom';
 
 class EmulatorApplication {
   private step0Host: WasmHost;
@@ -22,6 +23,7 @@ class EmulatorApplication {
   private selectCore: HTMLSelectElement;
   private fileRomInput: HTMLInputElement;
   private btnLoadRom: HTMLButtonElement;
+  private btnDemoRom: HTMLButtonElement;
   private btnStartAudio: HTMLButtonElement;
   private btnToggleCrt: HTMLButtonElement;
   private btnToggleAudio: HTMLButtonElement;
@@ -71,6 +73,7 @@ class EmulatorApplication {
     this.selectCore = document.getElementById('select-core') as HTMLSelectElement;
     this.fileRomInput = document.getElementById('file-rom') as HTMLInputElement;
     this.btnLoadRom = document.getElementById('btn-load-rom') as HTMLButtonElement;
+    this.btnDemoRom = document.getElementById('btn-demo-rom') as HTMLButtonElement;
     this.btnStartAudio = document.getElementById('btn-start-audio') as HTMLButtonElement;
     this.btnToggleCrt = document.getElementById('btn-toggle-crt') as HTMLButtonElement;
     this.btnToggleAudio = document.getElementById('btn-toggle-audio') as HTMLButtonElement;
@@ -228,6 +231,11 @@ class EmulatorApplication {
       this.fileRomInput.click();
     });
 
+    // Load Demo SNES ROM
+    this.btnDemoRom.addEventListener('click', () => {
+      this.loadDemoRom();
+    });
+
     this.fileRomInput.addEventListener('change', async () => {
       const file = this.fileRomInput.files?.[0];
       if (file) {
@@ -266,6 +274,33 @@ class EmulatorApplication {
     });
   }
 
+  public loadDemoRom(): void {
+    if (!this.snesReady) {
+      alert('SNES Core não está pronto.');
+      return;
+    }
+
+    try {
+      console.log('[App] Gerando e carregando Demo ROM SNES...');
+      const demoBytes = createSnesDemoRom();
+      const info = this.snesHost.loadRom(demoBytes);
+
+      this.activeCore = 'snes';
+      this.selectCore.value = 'snes';
+
+      this.valRomStatus.textContent = 'Executando Demo SNES 60 FPS';
+      this.valRomName.textContent = 'SNES WASM DEMO 60FPS.sfc';
+      this.valRomType.textContent = info.romType;
+      this.valResetVector.textContent = info.resetVectorHex;
+      this.valRomSize.textContent = `${(info.sizeBytes / 1024).toFixed(0)} KB`;
+
+      console.log('[App] Demo ROM carregada com sucesso!', info);
+    } catch (err) {
+      console.error('[App] Erro ao carregar Demo ROM:', err);
+      alert(`Erro ao iniciar demo: ${err}`);
+    }
+  }
+
   private async handleRomFile(file: File): Promise<void> {
     if (!this.snesReady) {
       alert('SNES Core não está pronto. Aguarde o carregamento ou recarregue a página.');
@@ -285,17 +320,24 @@ class EmulatorApplication {
         console.log('[App] Descomprimindo ZIP...');
         const unzipped = fflate.unzipSync(new Uint8Array(arrayBuffer));
 
-        // Prioridade: .sfc > .smc > .bin > arquivo maior
+        // Prioridade por extensões comuns de SNES
         let bestName: string | null = null;
         let bestData: Uint8Array | null = null;
         let bestScore = -1;
 
         for (const [filename, data] of Object.entries(unzipped)) {
+          // Ignora entradas de pastas ou arquivos de sistema do macOS
+          if (filename.endsWith('/') || filename.includes('__MACOSX') || filename.startsWith('.')) {
+            continue;
+          }
+
           const lower = filename.toLowerCase();
           let score = 0;
-          if (lower.endsWith('.sfc')) score = 3;
-          else if (lower.endsWith('.smc')) score = 2;
-          else if (lower.endsWith('.bin')) score = 1;
+          if (lower.endsWith('.sfc')) score = 5;
+          else if (lower.endsWith('.smc')) score = 4;
+          else if (lower.endsWith('.fig') || lower.endsWith('.swc')) score = 3;
+          else if (lower.endsWith('.bin') || lower.endsWith('.rom')) score = 2;
+          else score = 1;
 
           // Ignora arquivos muito pequenos (<= 512 bytes)
           if (data.length <= 512) continue;
@@ -308,12 +350,12 @@ class EmulatorApplication {
         }
 
         if (!bestData || !bestName) {
-          throw new Error('Nenhuma ROM válida (.sfc / .smc / .bin) encontrada no ZIP.');
+          throw new Error('Nenhuma ROM válida (.sfc / .smc / .bin / .fig / .swc) encontrada no ZIP.');
         }
 
         romBytes = bestData;
         internalName = `${file.name} → ${bestName}`;
-        console.log(`[App] ROM extraída: ${bestName} (${romBytes.length} bytes)`);
+        console.log(`[App] ROM extraída do ZIP: ${bestName} (${romBytes.length} bytes)`);
       }
 
       console.log(`[App] Enviando ${romBytes.length} bytes para snesHost.loadRom...`);

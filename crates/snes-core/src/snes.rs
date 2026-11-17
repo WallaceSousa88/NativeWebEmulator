@@ -44,6 +44,9 @@ impl Snes {
                 // Se NMI estiver habilitado no registrador $4200
                 if (self.bus.nmitimen & 0x80) != 0 {
                     self.cpu.trigger_nmi(&mut self.bus);
+                } else {
+                    // WAI é acordado por sinal de V-Blank no hardware real do SNES
+                    self.cpu.is_waiting = false;
                 }
             } else if line == 261 {
                 // Fim do V-Blank
