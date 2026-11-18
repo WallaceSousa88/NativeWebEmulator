@@ -245,17 +245,19 @@ class EmulatorApplication {
       }
     });
 
-    // Drag and Drop
-    this.canvasContainer.addEventListener('dragover', (e) => {
+    // Drag and Drop em toda a janela
+    window.addEventListener('dragover', (e) => {
       e.preventDefault();
       this.dropOverlay.classList.add('active');
     });
 
-    this.canvasContainer.addEventListener('dragleave', () => {
-      this.dropOverlay.classList.remove('active');
+    window.addEventListener('dragleave', (e) => {
+      if (e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) {
+        this.dropOverlay.classList.remove('active');
+      }
     });
 
-    this.canvasContainer.addEventListener('drop', async (e) => {
+    window.addEventListener('drop', async (e) => {
       e.preventDefault();
       this.dropOverlay.classList.remove('active');
       const file = e.dataTransfer?.files?.[0];
@@ -282,6 +284,7 @@ class EmulatorApplication {
 
     try {
       console.log('[App] Gerando e carregando Demo ROM SNES...');
+      this.audioOverlay.classList.add('hidden');
       const demoBytes = createSnesDemoRom();
       const info = this.snesHost.loadRom(demoBytes);
 
@@ -308,6 +311,7 @@ class EmulatorApplication {
     }
 
     try {
+      this.audioOverlay.classList.add('hidden');
       this.valRomStatus.textContent = `Carregando: ${file.name}...`;
       console.log(`[App] Carregando arquivo: ${file.name} (${file.size} bytes)`);
 
