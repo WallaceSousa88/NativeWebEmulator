@@ -54,7 +54,7 @@ impl Cartridge {
     }
 
     fn detect_rom_type(rom: &[u8]) -> (RomType, usize) {
-        fn score_header(rom: &[u8], offset: usize) -> i32 {
+        fn score_header(rom: &[u8], offset: usize, expected_hirom: bool) -> i32 {
             if rom.len() < offset + 64 {
                 return -100;
             }
@@ -63,6 +63,12 @@ impl Cartridge {
             let complement = u16::from_le_bytes([rom[offset + 0x1C], rom[offset + 0x1D]]);
             if checksum ^ complement == 0xFFFF {
                 score += 50;
+            }
+
+            let map_mode = rom[offset + 0x15];
+            let is_hirom_bit = (map_mode & 0x01) != 0;
+            if is_hirom_bit == expected_hirom {
+                score += 25;
             }
 
             let reset_vector = u16::from_le_bytes([rom[offset + 0x3C], rom[offset + 0x3D]]);
@@ -82,8 +88,8 @@ impl Cartridge {
             score
         }
 
-        let lorom_score = score_header(rom, 0x7FC0);
-        let hirom_score = score_header(rom, 0xFFC0);
+        let lorom_score = score_header(rom, 0x7FC0, false);
+        let hirom_score = score_header(rom, 0xFFC0, true);
 
         if hirom_score > lorom_score {
             (RomType::HiRom, 0xFFC0)
@@ -164,6 +170,12 @@ impl Cartridge {
             if !self.ram.is_empty() {
                 let ram_offset = ((bank as usize & 0x0F) << 15) | (addr as usize);
                 return self.ram[ram_offset % self.ram.len()];
+            }
+        } else if (0x40..=0x6F).contains(&bank) || (0xC0..=0xEF).contains(&bank) {
+            let rom_bank = (bank & 0x7F) as usize;
+            let offset = (rom_bank << 15) | ((addr & 0x7FFF) as usize);
+            if !self.rom.is_empty() {
+                return self.rom[offset % self.rom.len()];
             }
         }
         0

@@ -24,8 +24,15 @@ pub struct Ppu {
     pub vram_read_buffer: u16,            // Prefetch buffer para leitura do VRAM
     pub cgadd: u8,                        // $2121: Endereço CGRAM (0-255)
     pub cgdata_latch: Option<u8>,         // Latch do primeiro byte de CGDATA
+    pub cgread_latch: bool,               // Toggle para leitura CGRAM ($213B)
     pub tm: u8,                           // $212C: Main screen layer enable (BG1-4, OBJ)
     pub ts: u8,                           // $212D: Sub screen layer enable
+
+    // Mode 7 / PPU Hardware Multiplier ($211B-$211C -> $2134-$2136)
+    pub m7a: i16,
+    pub m7b: i8,
+    pub m7_prev: u8,
+    pub mpy_result: i32,
 }
 
 impl Ppu {
@@ -51,17 +58,43 @@ impl Ppu {
             vram_read_buffer: 0,
             cgadd: 0,
             cgdata_latch: None,
+            cgread_latch: false,
             tm: 0x1F, // Todas as camadas ligadas na Main Screen
             ts: 0,
+            m7a: 0,
+            m7b: 0,
+            m7_prev: 0,
+            mpy_result: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.framebuffer.fill(0xFF000000);
-        self.inidisp = 0x0F;
+        self.vram.fill(0);
+        self.cgram.fill(0);
+        self.oam.fill(0);
+        self.inidisp = 0x80; // Force Blank ON no reset (comportamento real do SNES)
+        self.obsel = 0;
         self.oam_addr = 0;
+        self.oam_latch = 0;
+        self.bg_mode = 0;
+        self.bg_sc = [0; 4];
+        self.bg_nba = [0; 2];
+        self.bg_hofs = [0; 4];
+        self.bg_vofs = [0; 4];
+        self.bg_prev_write = 0;
+        self.vmain = 0;
+        self.vmadd = 0;
+        self.vram_read_buffer = 0;
         self.cgadd = 0;
         self.cgdata_latch = None;
+        self.cgread_latch = false;
+        self.tm = 0;
+        self.ts = 0;
+        self.m7a = 0;
+        self.m7b = 0;
+        self.m7_prev = 0;
+        self.mpy_result = 0;
     }
 
     // =========================================================================
@@ -69,10 +102,9 @@ impl Ppu {
     // =========================================================================
     pub fn read_reg(&mut self, addr: u16) -> u8 {
         match addr {
-            0x2134..=0x2136 => {
-                // Multiplicação por hardware (MPYL, MPYM, MPYH)
-                0
-            }
+            0x2134 => (self.mpy_result & 0xFF) as u8,
+            0x2135 => ((self.mpy_result >> 8) & 0xFF) as u8,
+            0x2136 => ((self.mpy_result >> 16) & 0xFF) as u8,
             0x2137 => {
                 // Latch de software H/V counter
                 0
@@ -86,18 +118,33 @@ impl Ppu {
             0x2139 => {
                 // VMDATALREAD (com prefetch buffer)
                 let val = (self.vram_read_buffer & 0xFF) as u8;
-                self.step_vram_read();
+                if (self.vmain & 0x80) == 0 {
+                    self.increment_vmadd();
+                    self.update_vram_prefetch();
+                }
                 val
             }
             0x213A => {
                 // VMDATAHREAD (com prefetch buffer)
                 let val = ((self.vram_read_buffer >> 8) & 0xFF) as u8;
-                self.step_vram_read();
+                if (self.vmain & 0x80) != 0 {
+                    self.increment_vmadd();
+                    self.update_vram_prefetch();
+                }
                 val
             }
             0x213B => {
                 // CGDATAREAD
-                0
+                let color = self.cgram[self.cgadd as usize];
+                let val = if !self.cgread_latch {
+                    self.cgread_latch = true;
+                    (color & 0xFF) as u8
+                } else {
+                    self.cgread_latch = false;
+                    self.cgadd = self.cgadd.wrapping_add(1);
+                    ((color >> 8) & 0x7F) as u8
+                };
+                val
             }
             0x213E => {
                 // STAT77: PPU1 Status
@@ -194,9 +241,22 @@ impl Ppu {
                     self.increment_vmadd();
                 }
             }
+            0x211B => {
+                // M7A (também usado para multiplicação de hardware 16x8)
+                self.m7a = (((val as u16) << 8) | (self.m7_prev as u16)) as i16;
+                self.m7_prev = val;
+                self.mpy_result = (self.m7a as i32) * (self.m7b as i32);
+            }
+            0x211C => {
+                // M7B (8-bit signed multiplier)
+                self.m7b = val as i8;
+                self.m7_prev = val;
+                self.mpy_result = (self.m7a as i32) * (self.m7b as i32);
+            }
             0x2121 => {
                 self.cgadd = val;
                 self.cgdata_latch = None;
+                self.cgread_latch = false;
             }
             0x2122 => {
                 // CGDATA: Escrita 15-bit BGR555 em 2 bytes
@@ -236,13 +296,6 @@ impl Ppu {
         let low = self.vram[byte_addr] as u16;
         let high = self.vram[byte_addr + 1] as u16;
         self.vram_read_buffer = (high << 8) | low;
-    }
-
-    fn step_vram_read(&mut self) {
-        self.update_vram_prefetch();
-        if (self.vmain & 0x80) != 0 {
-            self.increment_vmadd();
-        }
     }
 
     // =========================================================================
@@ -291,17 +344,22 @@ impl Ppu {
             self.framebuffer[fb_offset + x] = backdrop_color;
         }
 
-        // 2. Renderizar Camada BG1 se habilitada na Main Screen (bit 0 de TM)
+        // 2. Renderizar camadas BG (de trás para frente: BG4 -> BG3 -> BG2 -> BG1)
+        let mode = self.bg_mode & 0x07;
+        if mode == 0 && (self.tm & 0x08) != 0 {
+            self.render_bg_scanline(3, y, fb_offset);
+        }
+        if mode <= 1 && (self.tm & 0x04) != 0 {
+            self.render_bg_scanline(2, y, fb_offset);
+        }
+        if (self.tm & 0x02) != 0 {
+            self.render_bg_scanline(1, y, fb_offset);
+        }
         if (self.tm & 0x01) != 0 {
             self.render_bg_scanline(0, y, fb_offset);
         }
 
-        // 3. Renderizar Camada BG2 se habilitada (bit 1 de TM)
-        if (self.tm & 0x02) != 0 {
-            self.render_bg_scanline(1, y, fb_offset);
-        }
-
-        // 4. Renderizar Sprites (OBJ) se habilitado (bit 4 de TM)
+        // 3. Renderizar Sprites (OBJ) se habilitado (bit 4 de TM)
         if (self.tm & 0x10) != 0 {
             self.render_sprites_scanline(y, fb_offset);
         }
@@ -313,6 +371,8 @@ impl Ppu {
         // ((sc & 0xFC) >> 2) * 0x0400 = (sc & 0xFC) << 8 words.
         let sc = self.bg_sc[bg_idx];
         let tilemap_base_words = ((sc & 0xFC) as usize) << 8;
+        let map_w_screens = if (sc & 0x01) != 0 { 2 } else { 1 };
+        let map_h_screens = if (sc & 0x02) != 0 { 2 } else { 1 };
 
         // Character (Tiles) Base Address em BYTES de VRAM
         // Bits de BGxNBA representam múltiplos de 0x1000 words = 0x2000 bytes (1 << 13).
@@ -325,8 +385,11 @@ impl Ppu {
 
         let h_scroll = self.bg_hofs[bg_idx] as usize;
         let v_scroll = self.bg_vofs[bg_idx] as usize;
-        let screen_y = (y + v_scroll) % 256;
-        let tile_y = screen_y / 8;
+        let map_pixel_w = map_w_screens * 256;
+        let map_pixel_h = map_h_screens * 256;
+        let screen_y = (y + v_scroll) % map_pixel_h;
+        let tile_y = (screen_y / 8) % 32;
+        let screen_y_idx = screen_y / 256;
         let in_tile_y = screen_y % 8;
 
         // Determina profundidade de cor:
@@ -335,16 +398,20 @@ impl Ppu {
         let bpp = match self.bg_mode & 0x07 {
             0 => 2,
             1 => if bg_idx < 2 { 4 } else { 2 },
+            3 | 4 => if bg_idx == 0 { 8 } else { 4 },
             _ => 4,
         };
 
         for x in 0..SCREEN_WIDTH {
-            let screen_x = (x + h_scroll) % 256;
-            let tile_x = screen_x / 8;
+            let screen_x = (x + h_scroll) % map_pixel_w;
+            let tile_x = (screen_x / 8) % 32;
+            let screen_x_idx = screen_x / 256;
             let in_tile_x = screen_x % 8;
 
+            let screen_offset = (screen_y_idx * map_w_screens + screen_x_idx) * 0x0400;
+
             // Entrada no Tilemap (2 bytes por tile)
-            let tile_entry_addr = (tilemap_base_words + (tile_y * 32 + tile_x)) * 2;
+            let tile_entry_addr = ((tilemap_base_words + screen_offset + (tile_y * 32 + tile_x)) & 0x7FFF) * 2;
             if tile_entry_addr + 1 >= self.vram.len() {
                 continue;
             }
@@ -409,37 +476,66 @@ impl Ppu {
     }
 
     fn render_sprites_scanline(&mut self, y: usize, fb_offset: usize) {
-        // Tabela OAM contém 128 sprites (4 bytes cada na tabela baixa)
+        // Tabela OAM contém 128 sprites (4 bytes cada na tabela baixa + 2 bits cada na tabela alta)
         // No SNES, bits 2..0 de OBSEL representam múltiplos de 0x2000 words = 0x4000 bytes.
         let sprite_base_bytes = ((self.obsel & 0x07) as usize) << 14;
+        let name_gap_bytes = (((self.obsel >> 3) & 0x03) as usize) << 13;
+        let (small_sz, large_sz) = match (self.obsel >> 5) & 0x07 {
+            0 => (8, 16),
+            1 => (8, 32),
+            2 => (8, 64),
+            3 => (16, 32),
+            4 => (16, 64),
+            5 => (32, 64),
+            _ => (16, 32),
+        };
 
-        for i in 0..128 {
+        for i in (0..128).rev() {
             let oam_idx = i * 4;
-            let spr_x = self.oam[oam_idx] as i32;
-            let spr_y = self.oam[oam_idx + 1] as usize;
-            let tile_num = self.oam[oam_idx + 2] as usize;
-            let attr = self.oam[oam_idx + 3];
+            let hi_byte = self.oam[512 + (i >> 2)];
+            let hi_shift = (i & 3) * 2;
+            let x_msb = ((hi_byte >> hi_shift) & 1) as i32;
+            let is_large = ((hi_byte >> (hi_shift + 1)) & 1) != 0;
+            let spr_size = if is_large { large_sz } else { small_sz };
 
-            let palette = ((attr >> 1) & 0x07) as usize + 8; // Paletas de sprites são 8 a 15 (cores 128..255)
+            let mut spr_x = (self.oam[oam_idx] as i32) | (x_msb << 8);
+            if spr_x >= 256 {
+                spr_x -= 512;
+            }
+            let spr_y = ((self.oam[oam_idx + 1] as usize) + 1) & 0xFF;
+            let attr = self.oam[oam_idx + 3];
+            let tile_base = (self.oam[oam_idx + 2] as usize) | (((attr & 0x01) as usize) << 8);
+
+            let palette = ((attr >> 1) & 0x07) as usize + 8;
             let h_flip = (attr & 0x40) != 0;
             let v_flip = (attr & 0x80) != 0;
 
-            // Sprites padrão 8x8
-            if y >= spr_y && y < spr_y + 8 {
-                let in_spr_y = if v_flip { 7 - (y - spr_y) } else { y - spr_y };
-                let tile_offset = sprite_base_bytes + tile_num * 32;
-                let line_offset = in_spr_y * 2;
+            let dy = (y.wrapping_sub(spr_y)) & 0xFF;
+            if dy < spr_size {
+                let actual_dy = if v_flip { spr_size - 1 - dy } else { dy };
+                let sub_tile_y = actual_dy / 8;
+                let in_spr_y = actual_dy % 8;
+                let tiles_across = spr_size / 8;
 
-                if tile_offset + line_offset + 17 < self.vram.len() {
-                    let p0 = self.vram[tile_offset + line_offset];
-                    let p1 = self.vram[tile_offset + line_offset + 1];
-                    let p2 = self.vram[tile_offset + line_offset + 16];
-                    let p3 = self.vram[tile_offset + line_offset + 17];
+                for dx in 0..spr_size {
+                    let actual_x = spr_x + (dx as i32);
+                    if actual_x >= 0 && actual_x < SCREEN_WIDTH as i32 {
+                        let actual_dx = if h_flip { spr_size - 1 - dx } else { dx };
+                        let sub_tile_x = actual_dx / 8;
+                        let in_spr_x = actual_dx % 8;
 
-                    for dx in 0..8 {
-                        let actual_x = spr_x + dx;
-                        if actual_x >= 0 && actual_x < SCREEN_WIDTH as i32 {
-                            let in_spr_x = if h_flip { 7 - dx } else { dx };
+                        let tile_num = (tile_base & 0x100)
+                            | (((tile_base & 0xFF) + sub_tile_y * 16 + sub_tile_x) & 0xFF);
+                        let name_table_offset = if (tile_num & 0x100) != 0 { name_gap_bytes } else { 0 };
+                        let tile_offset = (sprite_base_bytes + name_table_offset + (tile_num & 0xFF) * 32) & 0xFFFF;
+                        let line_offset = in_spr_y * 2;
+
+                        if tile_offset + line_offset + 17 < self.vram.len() {
+                            let p0 = self.vram[tile_offset + line_offset];
+                            let p1 = self.vram[tile_offset + line_offset + 1];
+                            let p2 = self.vram[tile_offset + line_offset + 16];
+                            let p3 = self.vram[tile_offset + line_offset + 17];
+
                             let bit_shift = 7 - in_spr_x;
                             let b0 = (p0 >> bit_shift) & 1;
                             let b1 = (p1 >> bit_shift) & 1;
@@ -455,6 +551,7 @@ impl Ppu {
                         }
                     }
                 }
+                let _ = tiles_across;
             }
         }
     }

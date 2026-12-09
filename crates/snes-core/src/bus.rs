@@ -13,7 +13,16 @@ pub struct Bus {
     pub nmi_flag: bool,
     pub vblank_flag: bool,
     pub hblank_flag: bool,
+    pub timeup_flag: bool,
+    pub htime: u16,
+    pub vtime: u16,
+    pub hdmaen: u8,
     pub joy1_state: u16,
+    pub joy_strobe: bool,
+    pub joy_shift: u16,
+
+    // WRAM Data Port ($2180-$2183)
+    pub wmadd: u32,
 
     // APU I/O Ports ($2140-$2143)
     // Inicializado com $AA e $BB (SPC700 Boot Handshake obrigatório para jogos comerciais)
@@ -42,7 +51,14 @@ impl Bus {
             nmi_flag: false,
             vblank_flag: false,
             hblank_flag: false,
+            timeup_flag: false,
+            htime: 0x01FF,
+            vtime: 0x01FF,
+            hdmaen: 0,
             joy1_state: 0,
+            joy_strobe: false,
+            joy_shift: 0,
+            wmadd: 0,
             apu_ports: [0xAA, 0xBB, 0x00, 0x00],
 
             wrmpya: 0xFF,
@@ -59,11 +75,25 @@ impl Bus {
     pub fn reset(&mut self) {
         self.wram.fill(0);
         self.ppu.reset();
+        self.dma = [DmaChannel::new(); 8];
         self.nmitimen = 0;
         self.nmi_flag = false;
         self.vblank_flag = false;
         self.hblank_flag = false;
+        self.timeup_flag = false;
+        self.htime = 0x01FF;
+        self.vtime = 0x01FF;
+        self.hdmaen = 0;
+        self.joy_strobe = false;
+        self.joy_shift = 0;
+        self.wmadd = 0;
         self.apu_ports = [0xAA, 0xBB, 0x00, 0x00];
+        self.wrmpya = 0xFF;
+        self.wrmpyb = 0;
+        self.wrdiv_dividend = 0xFFFF;
+        self.wrdiv_divisor = 0;
+        self.rddiv_quotient = 0;
+        self.rdmpy_product_or_remainder = 0;
         self.open_bus = 0;
     }
 
@@ -93,6 +123,23 @@ impl Bus {
                 self.apu_ports[idx]
             }
 
+            // WRAM Data Port ($2180)
+            (0x00..=0x3F | 0x80..=0xBF, 0x2180) => {
+                let val = self.wram[(self.wmadd & 0x1FFFF) as usize];
+                self.wmadd = (self.wmadd + 1) & 0x1FFFF;
+                val
+            }
+
+            // Manual Joypad ($4016)
+            (0x00..=0x3F | 0x80..=0xBF, 0x4016) => {
+                let bit = if (self.joy_shift & 0x8000) != 0 { 1 } else { 0 };
+                if !self.joy_strobe {
+                    self.joy_shift <<= 1;
+                }
+                bit
+            }
+            (0x00..=0x3F | 0x80..=0xBF, 0x4017) => 0x00,
+
             // Registradores de CPU e Controle ($4200 - $421F)
             (0x00..=0x3F | 0x80..=0xBF, 0x4210) => {
                 // RDNMI: Lê flag NMI (bit 7) e limpa imediatamente
@@ -101,8 +148,10 @@ impl Bus {
                 res
             }
             (0x00..=0x3F | 0x80..=0xBF, 0x4211) => {
-                // TIMEUP: IRQ status
-                0x00
+                // TIMEUP: IRQ status (bit 7) e limpa
+                let res = if self.timeup_flag { 0x80 } else { 0x00 };
+                self.timeup_flag = false;
+                res
             }
             (0x00..=0x3F | 0x80..=0xBF, 0x4212) => {
                 // HVBJOY: Status V-Blank (bit 7) e H-Blank (bit 6)
@@ -192,9 +241,49 @@ impl Bus {
                 self.apu_ports[idx] = val;
             }
 
+            // WRAM Data Port ($2180-$2183)
+            (0x00..=0x3F | 0x80..=0xBF, 0x2180) => {
+                self.wram[(self.wmadd & 0x1FFFF) as usize] = val;
+                self.wmadd = (self.wmadd + 1) & 0x1FFFF;
+            }
+            (0x00..=0x3F | 0x80..=0xBF, 0x2181) => {
+                self.wmadd = (self.wmadd & 0x1FF00) | (val as u32);
+            }
+            (0x00..=0x3F | 0x80..=0xBF, 0x2182) => {
+                self.wmadd = (self.wmadd & 0x100FF) | ((val as u32) << 8);
+            }
+            (0x00..=0x3F | 0x80..=0xBF, 0x2183) => {
+                self.wmadd = (self.wmadd & 0x0FFFF) | (((val as u32) & 0x01) << 16);
+            }
+
+            // Joypad Strobe ($4016)
+            (0x00..=0x3F | 0x80..=0xBF, 0x4016) => {
+                let new_strobe = (val & 0x01) != 0;
+                if new_strobe || (self.joy_strobe && !new_strobe) {
+                    // Latch joypad 1 (bit 15 = B, bit 14 = Y, ... bit 4 = R)
+                    self.joy_shift = self.joy1_state;
+                }
+                self.joy_strobe = new_strobe;
+            }
+
             // CPU Control & DMA ($4200 - $421F)
             (0x00..=0x3F | 0x80..=0xBF, 0x4200) => {
                 self.nmitimen = val;
+            }
+            (0x00..=0x3F | 0x80..=0xBF, 0x4207) => {
+                self.htime = (self.htime & 0x0100) | (val as u16);
+            }
+            (0x00..=0x3F | 0x80..=0xBF, 0x4208) => {
+                self.htime = (self.htime & 0x00FF) | (((val as u16) & 0x01) << 8);
+            }
+            (0x00..=0x3F | 0x80..=0xBF, 0x4209) => {
+                self.vtime = (self.vtime & 0x0100) | (val as u16);
+            }
+            (0x00..=0x3F | 0x80..=0xBF, 0x420A) => {
+                self.vtime = (self.vtime & 0x00FF) | (((val as u16) & 0x01) << 8);
+            }
+            (0x00..=0x3F | 0x80..=0xBF, 0x420C) => {
+                self.hdmaen = val;
             }
             (0x00..=0x3F | 0x80..=0xBF, 0x4202) => {
                 self.wrmpya = val;
@@ -321,6 +410,88 @@ impl Bus {
 
             self.dma[ch].src_addr = src_addr;
             self.dma[ch].byte_count = 0;
+        }
+    }
+
+    pub fn init_hdma(&mut self) {
+        for ch in 0..8 {
+            if (self.hdmaen & (1 << ch)) == 0 {
+                continue;
+            }
+            self.dma[ch].a2_addr = self.dma[ch].src_addr;
+            let bank = self.dma[ch].src_bank;
+            let addr = self.dma[ch].a2_addr;
+            let count = self.read_u8(bank, addr);
+            self.dma[ch].a2_addr = addr.wrapping_add(1);
+            self.dma[ch].line_counter = count;
+            if (self.dma[ch].control & 0x40) != 0 && count != 0 {
+                let ind_addr = self.read_u16(bank, self.dma[ch].a2_addr);
+                self.dma[ch].a2_addr = self.dma[ch].a2_addr.wrapping_add(2);
+                self.dma[ch].byte_count = ind_addr;
+            }
+        }
+    }
+
+    pub fn step_hdma(&mut self) {
+        for ch in 0..8 {
+            if (self.hdmaen & (1 << ch)) == 0 {
+                continue;
+            }
+            let lc = self.dma[ch].line_counter;
+            if lc == 0 {
+                continue;
+            }
+            let do_transfer = (lc & 0x80) != 0 || (lc & 0x7F) == lc;
+            let control = self.dma[ch].control;
+            let indirect = (control & 0x40) != 0;
+            let mode = control & 0x07;
+            let dest_b = 0x2100 | (self.dma[ch].dest_reg as u16);
+
+            let transfer_len = match mode {
+                0 => 1,
+                1 | 2 | 6 => 2,
+                _ => 4,
+            };
+
+            if do_transfer {
+                for i in 0..transfer_len {
+                    let current_dest = match mode {
+                        0 => dest_b,
+                        1 => dest_b + ((i % 2) as u16),
+                        2 | 6 => dest_b,
+                        3 | 7 => dest_b + (((i >> 1) % 2) as u16),
+                        _ => dest_b + ((i % 4) as u16),
+                    };
+                    let byte = if indirect {
+                        let b = self.dma[ch].hdma_bank;
+                        let a = self.dma[ch].byte_count;
+                        self.dma[ch].byte_count = a.wrapping_add(1);
+                        self.read_u8(b, a)
+                    } else {
+                        let b = self.dma[ch].src_bank;
+                        let a = self.dma[ch].a2_addr;
+                        self.dma[ch].a2_addr = a.wrapping_add(1);
+                        self.read_u8(b, a)
+                    };
+                    self.write_u8(0, current_dest, byte);
+                }
+            }
+
+            let new_lc = (lc & 0x7F).saturating_sub(1);
+            if new_lc == 0 {
+                let bank = self.dma[ch].src_bank;
+                let addr = self.dma[ch].a2_addr;
+                let next_lc = self.read_u8(bank, addr);
+                self.dma[ch].a2_addr = addr.wrapping_add(1);
+                self.dma[ch].line_counter = next_lc;
+                if indirect && next_lc != 0 {
+                    let ind_addr = self.read_u16(bank, self.dma[ch].a2_addr);
+                    self.dma[ch].a2_addr = self.dma[ch].a2_addr.wrapping_add(2);
+                    self.dma[ch].byte_count = ind_addr;
+                }
+            } else {
+                self.dma[ch].line_counter = (lc & 0x80) | new_lc;
+            }
         }
     }
 }

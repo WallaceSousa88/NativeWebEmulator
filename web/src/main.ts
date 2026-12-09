@@ -22,7 +22,6 @@ class EmulatorApplication {
   private dropOverlay: HTMLElement;
   private selectCore: HTMLSelectElement;
   private fileRomInput: HTMLInputElement;
-  private btnLoadRom: HTMLButtonElement;
   private btnDemoRom: HTMLButtonElement;
   private btnStartAudio: HTMLButtonElement;
   private btnToggleCrt: HTMLButtonElement;
@@ -72,7 +71,6 @@ class EmulatorApplication {
     this.dropOverlay = document.getElementById('drop-overlay') as HTMLElement;
     this.selectCore = document.getElementById('select-core') as HTMLSelectElement;
     this.fileRomInput = document.getElementById('file-rom') as HTMLInputElement;
-    this.btnLoadRom = document.getElementById('btn-load-rom') as HTMLButtonElement;
     this.btnDemoRom = document.getElementById('btn-demo-rom') as HTMLButtonElement;
     this.btnStartAudio = document.getElementById('btn-start-audio') as HTMLButtonElement;
     this.btnToggleCrt = document.getElementById('btn-toggle-crt') as HTMLButtonElement;
@@ -226,11 +224,6 @@ class EmulatorApplication {
       console.log('[App] Core alterado para:', this.activeCore);
     });
 
-    // Load ROM via File Input
-    this.btnLoadRom.addEventListener('click', () => {
-      this.fileRomInput.click();
-    });
-
     // Load Demo SNES ROM
     this.btnDemoRom.addEventListener('click', () => {
       this.loadDemoRom();
@@ -296,6 +289,7 @@ class EmulatorApplication {
       this.valRomType.textContent = info.romType;
       this.valResetVector.textContent = info.resetVectorHex;
       this.valRomSize.textContent = `${(info.sizeBytes / 1024).toFixed(0)} KB`;
+      this.updateTelemetryHUD(this.snesHost.getMemorySizeBytes());
 
       console.log('[App] Demo ROM carregada com sucesso!', info);
     } catch (err) {
@@ -374,6 +368,7 @@ class EmulatorApplication {
       this.valRomType.textContent = info.romType;
       this.valResetVector.textContent = info.resetVectorHex;
       this.valRomSize.textContent = `${(info.sizeBytes / 1024).toFixed(0)} KB`;
+      this.updateTelemetryHUD(this.snesHost.getMemorySizeBytes());
 
       console.log('[App] ROM carregada com sucesso!', info);
     } catch (err) {

@@ -125,10 +125,24 @@ impl Cpu {
     }
 
     #[inline(always)]
+    fn add_24bit(bank: u8, addr: u16, offset: u16) -> (u8, u16) {
+        let full = ((bank as u32) << 16) | (addr as u32);
+        let res = full.wrapping_add(offset as u32);
+        (((res >> 16) & 0xFF) as u8, (res & 0xFFFF) as u16)
+    }
+
+    #[inline(always)]
+    fn addr_dp_ind_long_y(&mut self, bus: &mut Bus) -> (u8, u16) {
+        let offset = self.fetch_u8(bus) as u16;
+        let (b, ptr) = bus.read_u24(0x00, self.regs.dp.wrapping_add(offset));
+        Self::add_24bit(b, ptr, self.regs.y)
+    }
+
+    #[inline(always)]
     fn addr_dp_ind_y(&mut self, bus: &mut Bus) -> (u8, u16) {
         let offset = self.fetch_u8(bus) as u16;
         let ptr = bus.read_u16(0x00, self.regs.dp.wrapping_add(offset));
-        (self.regs.dbr, ptr.wrapping_add(self.regs.y))
+        Self::add_24bit(self.regs.dbr, ptr, self.regs.y)
     }
 
     #[inline(always)]
@@ -148,13 +162,13 @@ impl Cpu {
     #[inline(always)]
     fn addr_abs_x(&mut self, bus: &mut Bus) -> (u8, u16) {
         let addr = self.fetch_u16(bus);
-        (self.regs.dbr, addr.wrapping_add(self.regs.x))
+        Self::add_24bit(self.regs.dbr, addr, self.regs.x)
     }
 
     #[inline(always)]
     fn addr_abs_y(&mut self, bus: &mut Bus) -> (u8, u16) {
         let addr = self.fetch_u16(bus);
-        (self.regs.dbr, addr.wrapping_add(self.regs.y))
+        Self::add_24bit(self.regs.dbr, addr, self.regs.y)
     }
 
     #[inline(always)]
@@ -168,13 +182,20 @@ impl Cpu {
     fn addr_long_x(&mut self, bus: &mut Bus) -> (u8, u16) {
         let addr = self.fetch_u16(bus);
         let bank = self.fetch_u8(bus);
-        (bank, addr.wrapping_add(self.regs.x))
+        Self::add_24bit(bank, addr, self.regs.x)
     }
 
     #[inline(always)]
     fn addr_sr(&mut self, bus: &mut Bus) -> (u8, u16) {
         let offset = self.fetch_u8(bus) as u16;
         (0x00, self.regs.sp.wrapping_add(offset))
+    }
+
+    #[inline(always)]
+    fn addr_sr_ind_y(&mut self, bus: &mut Bus) -> (u8, u16) {
+        let offset = self.fetch_u8(bus) as u16;
+        let ptr = bus.read_u16(0x00, self.regs.sp.wrapping_add(offset));
+        Self::add_24bit(self.regs.dbr, ptr, self.regs.y)
     }
 
     // =========================================================================
@@ -195,6 +216,30 @@ impl Cpu {
             self.regs.set_flag(flags::I, true);
             self.regs.set_flag(flags::D, false);
             self.regs.pc = bus.read_u16(0x00, 0xFFEA);
+            self.regs.pbr = 0;
+        }
+        self.is_waiting = false;
+        self.cycles += 7;
+    }
+
+    pub fn trigger_irq(&mut self, bus: &mut Bus) {
+        if self.regs.get_flag(flags::I) {
+            return;
+        }
+        if self.regs.e {
+            self.push_u16(bus, self.regs.pc);
+            self.push_u8(bus, self.regs.p & !flags::X);
+            self.regs.set_flag(flags::I, true);
+            self.regs.set_flag(flags::D, false);
+            self.regs.pc = bus.read_u16(0x00, 0xFFFE);
+            self.regs.pbr = 0;
+        } else {
+            self.push_u8(bus, self.regs.pbr);
+            self.push_u16(bus, self.regs.pc);
+            self.push_u8(bus, self.regs.p);
+            self.regs.set_flag(flags::I, true);
+            self.regs.set_flag(flags::D, false);
+            self.regs.pc = bus.read_u16(0x00, 0xFFEE);
             self.regs.pbr = 0;
         }
         self.is_waiting = false;
@@ -246,12 +291,72 @@ impl Cpu {
             0xC2 => { // REP
                 let mask = self.fetch_u8(bus);
                 self.regs.p &= !mask;
+                if self.regs.e {
+                    self.regs.p |= flags::M | flags::X;
+                }
                 3
             }
             0xE2 => { // SEP
                 let mask = self.fetch_u8(bus);
                 self.regs.p |= mask;
+                if self.regs.is_x_8bit() {
+                    self.regs.x &= 0xFF;
+                    self.regs.y &= 0xFF;
+                }
                 3
+            }
+            0xEB => { // XBA (Exchange B and A)
+                let low = self.regs.a & 0x00FF;
+                let high = (self.regs.a >> 8) & 0x00FF;
+                self.regs.a = (low << 8) | high;
+                self.regs.set_nz_8(high as u8);
+                3
+            }
+            0x00 => { // BRK
+                let _sig = self.fetch_u8(bus);
+                if self.regs.e {
+                    self.push_u16(bus, self.regs.pc);
+                    self.push_u8(bus, self.regs.p | flags::X);
+                    self.regs.set_flag(flags::I, true);
+                    self.regs.set_flag(flags::D, false);
+                    self.regs.pc = bus.read_u16(0x00, 0xFFFE);
+                    self.regs.pbr = 0;
+                    7
+                } else {
+                    self.push_u8(bus, self.regs.pbr);
+                    self.push_u16(bus, self.regs.pc);
+                    self.push_u8(bus, self.regs.p);
+                    self.regs.set_flag(flags::I, true);
+                    self.regs.set_flag(flags::D, false);
+                    self.regs.pc = bus.read_u16(0x00, 0xFFE6);
+                    self.regs.pbr = 0;
+                    8
+                }
+            }
+            0x02 => { // COP
+                let _sig = self.fetch_u8(bus);
+                if self.regs.e {
+                    self.push_u16(bus, self.regs.pc);
+                    self.push_u8(bus, self.regs.p & !flags::X);
+                    self.regs.set_flag(flags::I, true);
+                    self.regs.set_flag(flags::D, false);
+                    self.regs.pc = bus.read_u16(0x00, 0xFFF4);
+                    self.regs.pbr = 0;
+                    7
+                } else {
+                    self.push_u8(bus, self.regs.pbr);
+                    self.push_u16(bus, self.regs.pc);
+                    self.push_u8(bus, self.regs.p);
+                    self.regs.set_flag(flags::I, true);
+                    self.regs.set_flag(flags::D, false);
+                    self.regs.pc = bus.read_u16(0x00, 0xFFE4);
+                    self.regs.pbr = 0;
+                    8
+                }
+            }
+            0x42 => { // WDM
+                let _ = self.fetch_u8(bus);
+                2
             }
 
             // Stack Pushes / Pulls
@@ -273,7 +378,17 @@ impl Cpu {
                 }
             }
             0x08 => { self.push_u8(bus, self.regs.p); 3 } // PHP
-            0x28 => { self.regs.p = self.pull_u8(bus); 4 } // PLP
+            0x28 => { // PLP
+                self.regs.p = self.pull_u8(bus);
+                if self.regs.e {
+                    self.regs.p |= flags::M | flags::X;
+                }
+                if self.regs.is_x_8bit() {
+                    self.regs.x &= 0xFF;
+                    self.regs.y &= 0xFF;
+                }
+                4
+            }
             0xDA => { // PHX
                 if x_8 { self.push_u8(bus, (self.regs.x & 0xFF) as u8); 3 }
                 else { self.push_u16(bus, self.regs.x); 4 }
@@ -346,13 +461,15 @@ impl Cpu {
             0xB2 => op_at!(self, bus, addr_dp_ind, op_lda, 5),
             0xA1 => op_at!(self, bus, addr_dp_x_ind, op_lda, 6),
             0xB1 => op_at!(self, bus, addr_dp_ind_y, op_lda, 5),
-            0xB7 => op_at!(self, bus, addr_dp_ind_long, op_lda, 6),
+            0xA7 => op_at!(self, bus, addr_dp_ind_long, op_lda, 6),
+            0xB7 => op_at!(self, bus, addr_dp_ind_long_y, op_lda, 6),
             0xAD => op_at!(self, bus, addr_abs, op_lda, 4),
             0xBD => op_at!(self, bus, addr_abs_x, op_lda, 4),
             0xB9 => op_at!(self, bus, addr_abs_y, op_lda, 4),
             0xAF => op_at!(self, bus, addr_long, op_lda, 5),
             0xBF => op_at!(self, bus, addr_long_x, op_lda, 5),
             0xA3 => op_at!(self, bus, addr_sr, op_lda, 4),
+            0xB3 => op_at!(self, bus, addr_sr_ind_y, op_lda, 7),
 
             // STA
             0x85 => op_at!(self, bus, addr_dp, op_sta, 3),
@@ -360,13 +477,15 @@ impl Cpu {
             0x92 => op_at!(self, bus, addr_dp_ind, op_sta, 5),
             0x81 => op_at!(self, bus, addr_dp_x_ind, op_sta, 6),
             0x91 => op_at!(self, bus, addr_dp_ind_y, op_sta, 6),
-            0x97 => op_at!(self, bus, addr_dp_ind_long, op_sta, 6),
+            0x87 => op_at!(self, bus, addr_dp_ind_long, op_sta, 6),
+            0x97 => op_at!(self, bus, addr_dp_ind_long_y, op_sta, 6),
             0x8D => op_at!(self, bus, addr_abs, op_sta, 4),
             0x9D => op_at!(self, bus, addr_abs_x, op_sta, 5),
             0x99 => op_at!(self, bus, addr_abs_y, op_sta, 5),
             0x8F => op_at!(self, bus, addr_long, op_sta, 5),
             0x9F => op_at!(self, bus, addr_long_x, op_sta, 5),
             0x83 => op_at!(self, bus, addr_sr, op_sta, 4),
+            0x93 => op_at!(self, bus, addr_sr_ind_y, op_sta, 7),
 
             // STZ
             0x64 => op_at!(self, bus, addr_dp, op_stz, 3),
@@ -415,7 +534,7 @@ impl Cpu {
             0xA4 => op_at!(self, bus, addr_dp, op_ldy, 3),
             0xB4 => op_at!(self, bus, addr_dp_x, op_ldy, 4),
             0xAC => op_at!(self, bus, addr_abs, op_ldy, 4),
-            0xBC => op_at!(self, bus, addr_abs_y, op_ldy, 4),
+            0xBC => op_at!(self, bus, addr_abs_x, op_ldy, 4),
 
             // STY
             0x84 => op_at!(self, bus, addr_dp, op_sty, 3),
@@ -576,7 +695,15 @@ impl Cpu {
             0x40 => { // RTI
                 self.regs.p = self.pull_u8(bus);
                 self.regs.pc = self.pull_u16(bus);
-                if !self.regs.e { self.regs.pbr = self.pull_u8(bus); }
+                if !self.regs.e {
+                    self.regs.pbr = self.pull_u8(bus);
+                } else {
+                    self.regs.p |= flags::M | flags::X;
+                }
+                if self.regs.is_x_8bit() {
+                    self.regs.x &= 0xFF;
+                    self.regs.y &= 0xFF;
+                }
                 6
             }
 
@@ -617,10 +744,18 @@ impl Cpu {
             }
             0xC5 => op_at!(self, bus, addr_dp, op_cmp, 3),
             0xD5 => op_at!(self, bus, addr_dp_x, op_cmp, 4),
+            0xD2 => op_at!(self, bus, addr_dp_ind, op_cmp, 5),
+            0xC1 => op_at!(self, bus, addr_dp_x_ind, op_cmp, 6),
+            0xD1 => op_at!(self, bus, addr_dp_ind_y, op_cmp, 5),
+            0xC7 => op_at!(self, bus, addr_dp_ind_long, op_cmp, 6),
+            0xD7 => op_at!(self, bus, addr_dp_ind_long_y, op_cmp, 6),
             0xCD => op_at!(self, bus, addr_abs, op_cmp, 4),
             0xDD => op_at!(self, bus, addr_abs_x, op_cmp, 4),
             0xD9 => op_at!(self, bus, addr_abs_y, op_cmp, 4),
             0xCF => op_at!(self, bus, addr_long, op_cmp, 5),
+            0xDF => op_at!(self, bus, addr_long_x, op_cmp, 5),
+            0xC3 => op_at!(self, bus, addr_sr, op_cmp, 4),
+            0xD3 => op_at!(self, bus, addr_sr_ind_y, op_cmp, 7),
 
             0xE0 => { // CPX Imm
                 if x_8 {
@@ -663,9 +798,18 @@ impl Cpu {
             }
             0x65 => op_at!(self, bus, addr_dp, op_adc, 3),
             0x75 => op_at!(self, bus, addr_dp_x, op_adc, 4),
+            0x72 => op_at!(self, bus, addr_dp_ind, op_adc, 5),
+            0x61 => op_at!(self, bus, addr_dp_x_ind, op_adc, 6),
+            0x71 => op_at!(self, bus, addr_dp_ind_y, op_adc, 5),
+            0x67 => op_at!(self, bus, addr_dp_ind_long, op_adc, 6),
+            0x77 => op_at!(self, bus, addr_dp_ind_long_y, op_adc, 6),
             0x6D => op_at!(self, bus, addr_abs, op_adc, 4),
             0x7D => op_at!(self, bus, addr_abs_x, op_adc, 4),
             0x79 => op_at!(self, bus, addr_abs_y, op_adc, 4),
+            0x6F => op_at!(self, bus, addr_long, op_adc, 5),
+            0x7F => op_at!(self, bus, addr_long_x, op_adc, 5),
+            0x63 => op_at!(self, bus, addr_sr, op_adc, 4),
+            0x73 => op_at!(self, bus, addr_sr_ind_y, op_adc, 7),
 
             // Arithmetic: SBC
             0xE9 => { // SBC Imm
@@ -674,9 +818,18 @@ impl Cpu {
             }
             0xE5 => op_at!(self, bus, addr_dp, op_sbc, 3),
             0xF5 => op_at!(self, bus, addr_dp_x, op_sbc, 4),
+            0xF2 => op_at!(self, bus, addr_dp_ind, op_sbc, 5),
+            0xE1 => op_at!(self, bus, addr_dp_x_ind, op_sbc, 6),
+            0xF1 => op_at!(self, bus, addr_dp_ind_y, op_sbc, 5),
+            0xE7 => op_at!(self, bus, addr_dp_ind_long, op_sbc, 6),
+            0xF7 => op_at!(self, bus, addr_dp_ind_long_y, op_sbc, 6),
             0xED => op_at!(self, bus, addr_abs, op_sbc, 4),
             0xFD => op_at!(self, bus, addr_abs_x, op_sbc, 4),
             0xF9 => op_at!(self, bus, addr_abs_y, op_sbc, 4),
+            0xEF => op_at!(self, bus, addr_long, op_sbc, 5),
+            0xFF => op_at!(self, bus, addr_long_x, op_sbc, 5),
+            0xE3 => op_at!(self, bus, addr_sr, op_sbc, 4),
+            0xF3 => op_at!(self, bus, addr_sr_ind_y, op_sbc, 7),
 
             // Logical: AND
             0x29 => { // Imm
@@ -684,7 +837,19 @@ impl Cpu {
                 else { let v = self.fetch_u16(bus); self.regs.a &= v; self.regs.set_nz_16(self.regs.a); 3 }
             }
             0x25 => op_at!(self, bus, addr_dp, op_and, 3),
+            0x35 => op_at!(self, bus, addr_dp_x, op_and, 4),
+            0x32 => op_at!(self, bus, addr_dp_ind, op_and, 5),
+            0x21 => op_at!(self, bus, addr_dp_x_ind, op_and, 6),
+            0x31 => op_at!(self, bus, addr_dp_ind_y, op_and, 5),
+            0x27 => op_at!(self, bus, addr_dp_ind_long, op_and, 6),
+            0x37 => op_at!(self, bus, addr_dp_ind_long_y, op_and, 6),
             0x2D => op_at!(self, bus, addr_abs, op_and, 4),
+            0x3D => op_at!(self, bus, addr_abs_x, op_and, 4),
+            0x39 => op_at!(self, bus, addr_abs_y, op_and, 4),
+            0x2F => op_at!(self, bus, addr_long, op_and, 5),
+            0x3F => op_at!(self, bus, addr_long_x, op_and, 5),
+            0x23 => op_at!(self, bus, addr_sr, op_and, 4),
+            0x33 => op_at!(self, bus, addr_sr_ind_y, op_and, 7),
 
             // Logical: ORA
             0x09 => { // Imm
@@ -692,7 +857,19 @@ impl Cpu {
                 else { let v = self.fetch_u16(bus); self.regs.a |= v; self.regs.set_nz_16(self.regs.a); 3 }
             }
             0x05 => op_at!(self, bus, addr_dp, op_ora, 3),
+            0x15 => op_at!(self, bus, addr_dp_x, op_ora, 4),
+            0x12 => op_at!(self, bus, addr_dp_ind, op_ora, 5),
+            0x01 => op_at!(self, bus, addr_dp_x_ind, op_ora, 6),
+            0x11 => op_at!(self, bus, addr_dp_ind_y, op_ora, 5),
+            0x07 => op_at!(self, bus, addr_dp_ind_long, op_ora, 6),
+            0x17 => op_at!(self, bus, addr_dp_ind_long_y, op_ora, 6),
             0x0D => op_at!(self, bus, addr_abs, op_ora, 4),
+            0x1D => op_at!(self, bus, addr_abs_x, op_ora, 4),
+            0x19 => op_at!(self, bus, addr_abs_y, op_ora, 4),
+            0x0F => op_at!(self, bus, addr_long, op_ora, 5),
+            0x1F => op_at!(self, bus, addr_long_x, op_ora, 5),
+            0x03 => op_at!(self, bus, addr_sr, op_ora, 4),
+            0x13 => op_at!(self, bus, addr_sr_ind_y, op_ora, 7),
 
             // Logical: EOR
             0x49 => { // Imm
@@ -700,7 +877,19 @@ impl Cpu {
                 else { let v = self.fetch_u16(bus); self.regs.a ^= v; self.regs.set_nz_16(self.regs.a); 3 }
             }
             0x45 => op_at!(self, bus, addr_dp, op_eor, 3),
+            0x55 => op_at!(self, bus, addr_dp_x, op_eor, 4),
+            0x52 => op_at!(self, bus, addr_dp_ind, op_eor, 5),
+            0x41 => op_at!(self, bus, addr_dp_x_ind, op_eor, 6),
+            0x51 => op_at!(self, bus, addr_dp_ind_y, op_eor, 5),
+            0x47 => op_at!(self, bus, addr_dp_ind_long, op_eor, 6),
+            0x57 => op_at!(self, bus, addr_dp_ind_long_y, op_eor, 6),
             0x4D => op_at!(self, bus, addr_abs, op_eor, 4),
+            0x5D => op_at!(self, bus, addr_abs_x, op_eor, 4),
+            0x59 => op_at!(self, bus, addr_abs_y, op_eor, 4),
+            0x4F => op_at!(self, bus, addr_long, op_eor, 5),
+            0x5F => op_at!(self, bus, addr_long_x, op_eor, 5),
+            0x43 => op_at!(self, bus, addr_sr, op_eor, 4),
+            0x53 => op_at!(self, bus, addr_sr_ind_y, op_eor, 7),
 
             // BIT
             0x89 => { // BIT Imm
@@ -731,8 +920,12 @@ impl Cpu {
                 }
                 3
             }
-            0x2C => { // BIT abs
-                let (b, a) = self.addr_abs(bus);
+            0x2C | 0x34 | 0x3C => { // BIT abs / dp,X / abs,X
+                let (b, a) = match op {
+                    0x34 => self.addr_dp_x(bus),
+                    0x3C => self.addr_abs_x(bus),
+                    _ => self.addr_abs(bus),
+                };
                 if m_8 {
                     let mem = bus.read_u8(b, a);
                     self.regs.set_flag(flags::Z, ((self.regs.a as u8) & mem) == 0);
@@ -751,6 +944,7 @@ impl Cpu {
             0x54 | 0x44 => {
                 let dest_bank = self.fetch_u8(bus);
                 let src_bank = self.fetch_u8(bus);
+                self.regs.dbr = dest_bank;
                 let byte = bus.read_u8(src_bank, self.regs.x);
                 bus.write_u8(dest_bank, self.regs.y, byte);
                 if op == 0x54 { // MVN (Increment)
@@ -759,6 +953,10 @@ impl Cpu {
                 } else { // MVP (Decrement)
                     self.regs.x = self.regs.x.wrapping_sub(1);
                     self.regs.y = self.regs.y.wrapping_sub(1);
+                }
+                if x_8 {
+                    self.regs.x &= 0xFF;
+                    self.regs.y &= 0xFF;
                 }
                 self.regs.a = self.regs.a.wrapping_sub(1);
                 if self.regs.a != 0xFFFF {
@@ -1039,23 +1237,53 @@ impl Cpu {
     fn do_adc_8(&mut self, v: u8) {
         let a = (self.regs.a & 0xFF) as u32;
         let c = if self.regs.get_flag(flags::C) { 1 } else { 0 };
-        let sum = a + (v as u32) + c;
-        self.regs.set_flag(flags::C, sum > 0xFF);
-        self.regs.set_flag(flags::V, (!(a ^ (v as u32)) & (a ^ sum) & 0x80) != 0);
-        let res = (sum & 0xFF) as u8;
-        self.regs.a = (self.regs.a & 0xFF00) | (res as u16);
-        self.regs.set_nz_8(res);
+        if self.regs.get_flag(flags::D) {
+            let mut lo = (a & 0x0F) + ((v as u32) & 0x0F) + c;
+            if lo > 9 { lo += 6; }
+            let mut hi = (a >> 4) + ((v as u32) >> 4) + if lo > 0x0F { 1 } else { 0 };
+            let bin_sum = (a + (v as u32) + c) & 0xFF;
+            self.regs.set_flag(flags::V, (!(a ^ (v as u32)) & (a ^ (hi << 4)) & 0x80) != 0);
+            if hi > 9 { hi += 6; }
+            self.regs.set_flag(flags::C, hi > 0x0F);
+            let res = (((hi & 0x0F) << 4) | (lo & 0x0F)) as u8;
+            let _ = bin_sum;
+            self.regs.a = (self.regs.a & 0xFF00) | (res as u16);
+            self.regs.set_nz_8(res);
+        } else {
+            let sum = a + (v as u32) + c;
+            self.regs.set_flag(flags::C, sum > 0xFF);
+            self.regs.set_flag(flags::V, (!(a ^ (v as u32)) & (a ^ sum) & 0x80) != 0);
+            let res = (sum & 0xFF) as u8;
+            self.regs.a = (self.regs.a & 0xFF00) | (res as u16);
+            self.regs.set_nz_8(res);
+        }
     }
 
     fn do_adc_16(&mut self, v: u16) {
         let a = self.regs.a as u32;
         let c = if self.regs.get_flag(flags::C) { 1 } else { 0 };
-        let sum = a + (v as u32) + c;
-        self.regs.set_flag(flags::C, sum > 0xFFFF);
-        self.regs.set_flag(flags::V, (!(a ^ (v as u32)) & (a ^ sum) & 0x8000) != 0);
-        let res = (sum & 0xFFFF) as u16;
-        self.regs.a = res;
-        self.regs.set_nz_16(res);
+        if self.regs.get_flag(flags::D) {
+            let mut n0 = (a & 0x000F) + ((v as u32) & 0x000F) + c;
+            if n0 > 9 { n0 += 6; }
+            let mut n1 = ((a >> 4) & 0x000F) + (((v as u32) >> 4) & 0x000F) + if n0 > 0x0F { 1 } else { 0 };
+            if n1 > 9 { n1 += 6; }
+            let mut n2 = ((a >> 8) & 0x000F) + (((v as u32) >> 8) & 0x000F) + if n1 > 0x0F { 1 } else { 0 };
+            if n2 > 9 { n2 += 6; }
+            let mut n3 = ((a >> 12) & 0x000F) + (((v as u32) >> 12) & 0x000F) + if n2 > 0x0F { 1 } else { 0 };
+            self.regs.set_flag(flags::V, (!(a ^ (v as u32)) & (a ^ (n3 << 12)) & 0x8000) != 0);
+            if n3 > 9 { n3 += 6; }
+            self.regs.set_flag(flags::C, n3 > 0x0F);
+            let res = (((n3 & 0xF) << 12) | ((n2 & 0xF) << 8) | ((n1 & 0xF) << 4) | (n0 & 0xF)) as u16;
+            self.regs.a = res;
+            self.regs.set_nz_16(res);
+        } else {
+            let sum = a + (v as u32) + c;
+            self.regs.set_flag(flags::C, sum > 0xFFFF);
+            self.regs.set_flag(flags::V, (!(a ^ (v as u32)) & (a ^ sum) & 0x8000) != 0);
+            let res = (sum & 0xFFFF) as u16;
+            self.regs.a = res;
+            self.regs.set_nz_16(res);
+        }
     }
 
     fn op_sbc(&mut self, bus: &mut Bus, (b, a): (u8, u16), cyc: u32) -> u32 {
@@ -1075,7 +1303,15 @@ impl Cpu {
         let diff = a - (v as i32) - c;
         self.regs.set_flag(flags::C, diff >= 0);
         self.regs.set_flag(flags::V, (((a ^ (v as i32)) & (a ^ diff)) & 0x80) != 0);
-        let res = (diff as u8) & 0xFF;
+        let res = if self.regs.get_flag(flags::D) {
+            let mut lo = (a & 0x0F) - ((v as i32) & 0x0F) - c;
+            let mut hi = (a >> 4) - ((v as i32) >> 4);
+            if lo < 0 { lo -= 6; hi -= 1; }
+            if hi < 0 { hi -= 6; }
+            (((hi & 0x0F) << 4) | (lo & 0x0F)) as u8
+        } else {
+            (diff as u8) & 0xFF
+        };
         self.regs.a = (self.regs.a & 0xFF00) | (res as u16);
         self.regs.set_nz_8(res);
     }
@@ -1086,7 +1322,19 @@ impl Cpu {
         let diff = a - (v as i32) - c;
         self.regs.set_flag(flags::C, diff >= 0);
         self.regs.set_flag(flags::V, (((a ^ (v as i32)) & (a ^ diff)) & 0x8000) != 0);
-        let res = (diff as u16) & 0xFFFF;
+        let res = if self.regs.get_flag(flags::D) {
+            let mut n0 = (a & 0x0F) - ((v as i32) & 0x0F) - c;
+            let mut n1 = ((a >> 4) & 0x0F) - (((v as i32) >> 4) & 0x0F);
+            let mut n2 = ((a >> 8) & 0x0F) - (((v as i32) >> 8) & 0x0F);
+            let mut n3 = ((a >> 12) & 0x0F) - (((v as i32) >> 12) & 0x0F);
+            if n0 < 0 { n0 -= 6; n1 -= 1; }
+            if n1 < 0 { n1 -= 6; n2 -= 1; }
+            if n2 < 0 { n2 -= 6; n3 -= 1; }
+            if n3 < 0 { n3 -= 6; }
+            (((n3 & 0xF) << 12) | ((n2 & 0xF) << 8) | ((n1 & 0xF) << 4) | (n0 & 0xF)) as u16
+        } else {
+            (diff as u16) & 0xFFFF
+        };
         self.regs.a = res;
         self.regs.set_nz_16(res);
     }
@@ -1270,7 +1518,7 @@ impl Cpu {
             0x08 | 0x28 | 0x48 | 0x68 | 0x8B | 0xAB | 0x0B | 0x2B | 0x4B | 0xDA | 0xFA | 0x5A | 0x7A | // Stack (PHP, PLP, etc)
             0xAA | 0x8A | 0xA8 | 0x98 | 0xBA | 0x9A | 0xBB | 0x9B | 0x5B | 0x7B | 0x1B | 0x3B | // Transfers (TAX, TXA, etc)
             0x1A | 0x3A | 0xE8 | 0xC8 | 0xCA | 0x88 | // Incs/Decs (INA, DEA, INX, INY, DEX, DEY)
-            0xEA | 0xCB | 0xDB | 0xFB | 0x60 | 0x6B | 0x40 | // NOP, WAI, STP, XCE, RTS, RTL, RTI
+            0xEA | 0xCB | 0xDB | 0xFB | 0xEB | 0x60 | 0x6B | 0x40 | // NOP, WAI, STP, XCE, XBA, RTS, RTL, RTI
             0x0A | 0x4A | 0x2A | 0x6A => 0, // ASL A, LSR A, ROL A, ROR A
 
             // Imediatos com tamanho dependente de M (A/Memória):
@@ -1284,7 +1532,7 @@ impl Cpu {
             }
 
             // Endereçamento Longo (24-bit: 3 bytes totais -> 2 de operando + 1 banco = 3 operandos):
-            0x5C | 0x22 | 0xAF | 0xBF | 0x8F | 0x9F | 0xCF | 0xEF | 0x6F | 0x0F | 0x2F | 0x4F | 0x07 | 0x27 | 0x47 | 0x67 | 0x87 | 0xA7 | 0xC7 | 0xE7 => 3,
+            0x5C | 0x22 | 0xAF | 0xBF | 0x8F | 0x9F | 0xCF | 0xDF | 0xEF | 0xFF | 0x6F | 0x7F | 0x0F | 0x1F | 0x2F | 0x3F | 0x4F | 0x5F => 3,
 
             // Move block (MVN, MVP): 2 bytes de operandos (src, dst)
             0x54 | 0x44 => 2,

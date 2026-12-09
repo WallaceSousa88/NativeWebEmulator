@@ -36,6 +36,12 @@ impl Snes {
         const CYCLES_PER_SCANLINE: u32 = 1364 / 4; // Master clock (~21.477 MHz) / ~3.58 MHz CPU
 
         for line in 0..SCANLINES_PER_FRAME {
+            if line == 0 {
+                self.bus.vblank_flag = false;
+                self.bus.nmi_flag = false;
+                self.bus.init_hdma();
+            }
+
             // Início do V-Blank na scanline 224
             if line == 224 {
                 self.bus.vblank_flag = true;
@@ -53,9 +59,28 @@ impl Snes {
                 self.bus.vblank_flag = false;
             }
 
+            // V-IRQ ($4200 bits 5..4)
+            let irq_mode = (self.bus.nmitimen >> 4) & 0x03;
+            if (irq_mode == 2 || irq_mode == 3) && line == (self.bus.vtime as usize) {
+                self.bus.timeup_flag = true;
+                self.cpu.trigger_irq(&mut self.bus);
+            }
+
+            self.bus.hblank_flag = false;
+
             // Executa os ciclos da CPU nesta scanline
             let mut line_cycles = 0;
             while line_cycles < CYCLES_PER_SCANLINE {
+                if line_cycles >= 274 && !self.bus.hblank_flag {
+                    self.bus.hblank_flag = true;
+                    if irq_mode == 1 {
+                        self.bus.timeup_flag = true;
+                        self.cpu.trigger_irq(&mut self.bus);
+                    }
+                    if line < SCREEN_HEIGHT {
+                        self.bus.step_hdma();
+                    }
+                }
                 let cycles = self.cpu.step(&mut self.bus);
                 line_cycles += cycles;
                 self.cpu.cycles += cycles as u64;
