@@ -217,3 +217,8 @@ pub extern "C" fn snes_render_test_pattern() {
 pub extern "C" fn snes_is_rom_loaded() -> u32 {
     with_snes(|s| s.bus.cartridge.is_some() as u32).unwrap_or(0)
 }
+
+#[no_mangle]
+pub extern "C" fn snes_read_mem(bank: u8, addr: u16) -> u8 {
+    with_snes_mut(|s| s.bus.read_u8(bank, addr)).unwrap_or(0)
+}

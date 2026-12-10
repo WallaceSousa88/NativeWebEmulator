@@ -27,6 +27,8 @@ pub struct Bus {
     // APU I/O Ports ($2140-$2143)
     // Inicializado com $AA e $BB (SPC700 Boot Handshake obrigatório para jogos comerciais)
     pub apu_ports: [u8; 4],
+    pub apu_ipl_state: u8, // 0 = Waiting $CC ($AA/$BB ready), 1 = Uploading ($CC received), 2 = Running
+    pub apu_read_count: u8,
 
     // Hardware Math (Ricoh 5A22 Multiplier / Divider)
     pub wrmpya: u8,
@@ -60,6 +62,8 @@ impl Bus {
             joy_shift: 0,
             wmadd: 0,
             apu_ports: [0xAA, 0xBB, 0x00, 0x00],
+            apu_ipl_state: 0,
+            apu_read_count: 0,
 
             wrmpya: 0xFF,
             wrmpyb: 0,
@@ -88,6 +92,8 @@ impl Bus {
         self.joy_shift = 0;
         self.wmadd = 0;
         self.apu_ports = [0xAA, 0xBB, 0x00, 0x00];
+        self.apu_ipl_state = 0;
+        self.apu_read_count = 0;
         self.wrmpya = 0xFF;
         self.wrmpyb = 0;
         self.wrdiv_dividend = 0xFFFF;
@@ -120,7 +126,20 @@ impl Bus {
             // Portas APU I/O ($2140 - $2143)
             (0x00..=0x3F | 0x80..=0xBF, 0x2140..=0x2143) => {
                 let idx = (addr - 0x2140) as usize;
-                self.apu_ports[idx]
+                let mut val = self.apu_ports[idx];
+                if self.apu_ipl_state == 2 {
+                    if idx == 0 {
+                        // Após finalizar upload IPL, muitos jogos aguardam $2140 zerar
+                        self.apu_read_count = self.apu_read_count.wrapping_add(1);
+                        if self.apu_read_count >= 2 {
+                            self.apu_ports[0] = 0x00;
+                        }
+                    } else if idx == 3 && val == 0 {
+                        // Alguns drivers SPC700 retornam nibble não-zero em $2143 como heartbeat/ACK
+                        val = 0x01;
+                    }
+                }
+                val
             }
 
             // WRAM Data Port ($2180)
@@ -235,10 +254,40 @@ impl Bus {
                 self.ppu.write_reg(addr, val);
             }
 
-            // Portas APU I/O ($2140 - $2143): Ecoa o handshake da CPU para liberar o boot
+            // Portas APU I/O ($2140 - $2143): Máquina de estados do protocolo IPL do SPC700
             (0x00..=0x3F | 0x80..=0xBF, 0x2140..=0x2143) => {
                 let idx = (addr - 0x2140) as usize;
-                self.apu_ports[idx] = val;
+                match self.apu_ipl_state {
+                    0 => {
+                        // Aguardando kickoff $CC em $2140 (enquanto mantém $AA/$BB visível)
+                        if idx == 0 && val == 0xCC {
+                            self.apu_ports[0] = 0xCC;
+                            self.apu_ipl_state = 1;
+                        } else if idx >= 2 {
+                            self.apu_ports[idx] = val;
+                        }
+                    }
+                    1 => {
+                        // Upload IPL em andamento: ecoa $2140..$2143
+                        self.apu_ports[idx] = val;
+                        if idx == 0 && self.apu_ports[1] == 0x00 && val != 0xCC {
+                            // CPU sinalizou execução do código enviado ($2141 == 0)
+                            self.apu_ipl_state = 2;
+                            self.apu_read_count = 0;
+                        }
+                    }
+                    _ => {
+                        // Driver SPC700 rodando: ecoa escrita; se escrever $FF em $2140 com $F0 em $2141, volta ao IPL
+                        if idx == 0 && val == 0xFF && self.apu_ports[1] == 0xF0 {
+                            self.apu_ports[0] = 0xAA;
+                            self.apu_ports[1] = 0xBB;
+                            self.apu_ipl_state = 0;
+                        } else {
+                            self.apu_ports[idx] = val;
+                            self.apu_read_count = 0;
+                        }
+                    }
+                }
             }
 
             // WRAM Data Port ($2180-$2183)
