@@ -167,26 +167,6 @@ export class SnesHost {
     if (!this.romLoaded) return;
     this.exports.snes_step_frame();
     this.frameCount++;
-
-    // Log de diagnóstico nos primeiros frames
-    if (this.frameCount <= 5 || this.frameCount % 60 === 0) {
-      const inidisp = this.exports.snes_get_inidisp();
-      const pc = this.exports.snes_get_pc();
-      const pbr = this.exports.snes_get_pbr();
-      const fbPtr = this.exports.snes_get_fb_ptr();
-      const fbLen = this.exports.snes_get_fb_len();
-
-      // Lê primeiros pixels do framebuffer
-      let pixelSample = 'N/A';
-      if (fbPtr > 0 && fbLen > 0 && fbPtr + fbLen <= this.exports.memory.buffer.byteLength) {
-        const fb = new Uint8Array(this.exports.memory.buffer, fbPtr, Math.min(fbLen, 16));
-        pixelSample = Array.from(fb.slice(0, 8)).map(b => b.toString(16).padStart(2,'0')).join(' ');
-      }
-
-      console.log(
-        `[SnesHost] Frame#${this.frameCount} | PC=${pbr.toString(16)}:${pc.toString(16)} | INIDISP=0x${inidisp.toString(16)} | FB[0..7]=${pixelSample} | ptr=0x${fbPtr.toString(16)}`
-      );
-    }
   }
 
   public getFramebufferView(): Uint8Array {

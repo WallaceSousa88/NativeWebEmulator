@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>NativeWebEmulator - SNES Core & Pipeline</title>
+    <title>NativeWebEmulator - SNES</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
@@ -12,14 +12,14 @@
       <header class="app-header">
         <div class="logo">
           <span class="logo-icon">⚡</span>
-          <h1>NativeWebEmulator <span class="tag">SNES Core (65c816 + Wasm + ZIP)</span></h1>
+          <h1>NativeWebEmulator</h1>
+          <span class="rom-pill" id="val-rom-status">Aguardando ROM...</span>
         </div>
         <div class="header-badges">
-          <select id="select-core" class="core-select">
-            <option value="snes">🎮 SNES Core (65c816 + PPU)</option>
-            <option value="step0">🧪 Step 0 (Mock Pattern)</option>
+          <select id="select-core" class="core-select" title="Selecionar Core">
+            <option value="snes">🎮 SNES</option>
+            <option value="step0">🧪 Demo Padrão</option>
           </select>
-          <span class="badge badge-purple">256x224 (4:3)</span>
           <span class="badge badge-green" id="fps-badge">60.0 FPS</span>
         </div>
       </header>
@@ -32,126 +32,39 @@
               <span class="drop-icon">📥</span>
               <p>Solte a ROM aqui (.zip, .sfc, .smc)</p>
             </div>
-            <div id="audio-overlay" class="audio-overlay">
-              <button id="btn-start-audio" class="btn btn-primary">
-                🔊 Clique para Ativar Áudio & Emulador
-              </button>
-            </div>
           </div>
 
           <div class="toolbar">
             <input type="file" id="file-rom" accept=".zip,.sfc,.smc,.bin,.fig,.swc,.rom" class="sr-only" />
             <label for="file-rom" id="btn-load-rom" class="btn btn-primary-alt" style="cursor: pointer;">
-              📂 Carregar ROM (.zip / .sfc / .smc)
+              📂 Carregar ROM
             </label>
             <button id="btn-demo-rom" class="btn btn-primary" type="button">
-              🎮 Carregar Demo SNES
+              🎮 Demo SNES
             </button>
             <button id="btn-toggle-crt" class="btn btn-secondary" type="button">
-              📺 CRT Shader: <strong id="crt-status">LIGADO</strong>
+              📺 CRT: <strong id="crt-status">LIGADO</strong>
             </button>
             <button id="btn-toggle-audio" class="btn btn-secondary" type="button">
-              🔊 Áudio: <strong id="audio-status">ATIVAR ÁUDIO</strong>
+              🔊 Áudio: <strong id="audio-status">AUTO</strong>
             </button>
             <button id="btn-fullscreen" class="btn btn-secondary" type="button">
               ⛶ Tela Cheia
             </button>
           </div>
+
+          <div class="controls-bar">
+            <span><kbd>Setas</kbd>/<kbd>WASD</kbd> Mover</span>
+            <span><kbd>X</kbd>/<kbd>L</kbd> A</span>
+            <span><kbd>Z</kbd>/<kbd>K</kbd> B</span>
+            <span><kbd>C</kbd>/<kbd>I</kbd> Y</span>
+            <span><kbd>V</kbd>/<kbd>O</kbd> X</span>
+            <span><kbd>Q</kbd>/<kbd>E</kbd> L/R</span>
+            <span><kbd>Enter</kbd> Start</span>
+            <span><kbd>Shift</kbd> Select</span>
+            <span class="gamepad-pill" id="val-input-device">⌨️ Teclado</span>
+          </div>
         </div>
-
-        <aside class="sidebar">
-          <div class="panel">
-            <h3>🎮 Informações do Cartucho (SNES)</h3>
-            <div class="metrics-grid">
-              <div class="metric">
-                <span class="label">Status:</span>
-                <span class="value" id="val-rom-status">Aguardando ROM...</span>
-              </div>
-              <div class="metric">
-                <span class="label">Arquivo:</span>
-                <span class="value" id="val-rom-name">-</span>
-              </div>
-              <div class="metric">
-                <span class="label">Mapeamento:</span>
-                <span class="value" id="val-rom-type">-</span>
-              </div>
-              <div class="metric">
-                <span class="label">Reset Vector:</span>
-                <span class="value highlight" id="val-reset-vector">-</span>
-              </div>
-              <div class="metric">
-                <span class="label">Tamanho Descomprimido:</span>
-                <span class="value" id="val-rom-size">-</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="panel">
-            <h3>🔍 CPU 65c816 Debug Inspector</h3>
-            <div class="metrics-grid">
-              <div class="metric">
-                <span class="label">PC (Program Counter):</span>
-                <span class="value highlight" id="dbg-pc">$00:0000</span>
-              </div>
-              <div class="metric">
-                <span class="label">Acumulador (A):</span>
-                <span class="value" id="dbg-a">$0000</span>
-              </div>
-              <div class="metric">
-                <span class="label">Índices (X / Y):</span>
-                <span class="value" id="dbg-xy">$0000 / $0000</span>
-              </div>
-              <div class="metric">
-                <span class="label">Pilha (SP) / Flags (P):</span>
-                <span class="value" id="dbg-sp-p">$01FF / $34</span>
-              </div>
-              <div class="metric">
-                <span class="label">Último Opcode / INIDISP:</span>
-                <span class="value" id="dbg-op-disp">$EA / 0x0F</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="panel">
-            <h3>📊 Telemetria de Desempenho</h3>
-            <div class="metrics-grid">
-              <div class="metric">
-                <span class="label">Taxa de Quadros:</span>
-                <span class="value" id="val-fps">60.0 FPS</span>
-              </div>
-              <div class="metric">
-                <span class="label">Tempo de Frame (Total):</span>
-                <span class="value" id="val-frametime">16.6 ms</span>
-              </div>
-              <div class="metric">
-                <span class="label">Tempo Wasm Core:</span>
-                <span class="value highlight" id="val-wasmtime">0.15 ms</span>
-              </div>
-              <div class="metric">
-                <span class="label">Wasm Heap Buffer:</span>
-                <span class="value" id="val-wasmmem">-</span>
-              </div>
-              <div class="metric">
-                <span class="label">Dispositivo de Entrada:</span>
-                <span class="value" id="val-input-device">Teclado</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="panel">
-            <h3>🎮 Controles SNES (Mapeamento)</h3>
-            <ul class="control-list">
-              <li><kbd>Setas</kbd> / <kbd>W A S D</kbd> : D-Pad</li>
-              <li><kbd>X</kbd> / <kbd>L</kbd> : Botão A</li>
-              <li><kbd>Z</kbd> / <kbd>K</kbd> : Botão B</li>
-              <li><kbd>C</kbd> / <kbd>I</kbd> : Botão Y</li>
-              <li><kbd>V</kbd> / <kbd>O</kbd> : Botão X</li>
-              <li><kbd>Q</kbd> : Botão L | <kbd>E</kbd> : Botão R</li>
-              <li><kbd>Enter</kbd> : Start | <kbd>Shift</kbd> : Select</li>
-              <li><span class="tag-sm">Gamepad USB/BT</span> : Mapeado nativo</li>
-            </ul>
-          </div>
-        </aside>
       </main>
     </div>
     <script type="module" src="/src/main.ts"></script>

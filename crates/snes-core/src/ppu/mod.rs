@@ -6,6 +6,8 @@ pub struct Ppu {
     pub framebuffer: [u32; TOTAL_PIXELS], // RGBA8888
     pub vram: [u8; 0x10000],              // 64 KB VRAM
     pub cgram: [u16; 256],                // 256 cores BGR555 (15-bit)
+    pub cgram_rgba: [u32; 256],           // Cache RGBA8888 pré-calculado com brilho
+    pub palette_dirty: bool,
     pub oam: [u8; 544],                   // 512 bytes tabela principal + 32 bytes tabela alta
 
     // Registradores
@@ -41,6 +43,8 @@ impl Ppu {
             framebuffer: [0xFF000000; TOTAL_PIXELS],
             vram: [0; 0x10000],
             cgram: [0; 256],
+            cgram_rgba: [0xFF000000; 256],
+            palette_dirty: true,
             oam: [0; 544],
 
             inidisp: 0x0F, // Brilho total por padrão
@@ -72,6 +76,8 @@ impl Ppu {
         self.framebuffer.fill(0xFF000000);
         self.vram.fill(0);
         self.cgram.fill(0);
+        self.cgram_rgba.fill(0xFF000000);
+        self.palette_dirty = true;
         self.oam.fill(0);
         self.inidisp = 0x80; // Force Blank ON no reset (comportamento real do SNES)
         self.obsel = 0;
@@ -161,7 +167,10 @@ impl Ppu {
     pub fn write_reg(&mut self, addr: u16, val: u8) {
         match addr {
             0x2100 => {
-                self.inidisp = val;
+                if self.inidisp != val {
+                    self.inidisp = val;
+                    self.palette_dirty = true;
+                }
             }
             0x2101 => {
                 self.obsel = val;
@@ -267,6 +276,7 @@ impl Ppu {
                     Some(low_byte) => {
                         let color15 = ((val as u16 & 0x7F) << 8) | (low_byte as u16);
                         self.cgram[self.cgadd as usize] = color15;
+                        self.palette_dirty = true;
                         self.cgadd = self.cgadd.wrapping_add(1);
                         self.cgdata_latch = None;
                     }
@@ -320,6 +330,29 @@ impl Ppu {
         0xFF000000 | (b << 16) | (g << 8) | r
     }
 
+    #[inline(always)]
+    fn rebuild_palette(&mut self) {
+        if !self.palette_dirty {
+            return;
+        }
+        let brightness = (self.inidisp & 0x0F) as u32;
+        if brightness == 0 || (self.inidisp & 0x80) != 0 {
+            self.cgram_rgba.fill(0xFF000000);
+        } else {
+            for i in 0..256 {
+                let bgr = self.cgram[i];
+                let r5 = (bgr & 0x001F) as u32;
+                let g5 = ((bgr >> 5) & 0x001F) as u32;
+                let b5 = ((bgr >> 10) & 0x001F) as u32;
+                let r = ((r5 * 255 / 31) * brightness) / 15;
+                let g = ((g5 * 255 / 31) * brightness) / 15;
+                let b = ((b5 * 255 / 31) * brightness) / 15;
+                self.cgram_rgba[i] = 0xFF000000 | (b << 16) | (g << 8) | r;
+            }
+        }
+        self.palette_dirty = false;
+    }
+
     // =========================================================================
     // Rasterizador de Scanline (Renderiza 1 Linha Horizontal a cada H-Blank)
     // =========================================================================
@@ -332,50 +365,66 @@ impl Ppu {
 
         // Se Force Blank estiver ativo, preenche a linha com preto
         if (self.inidisp & 0x80) != 0 {
-            for x in 0..SCREEN_WIDTH {
-                self.framebuffer[fb_offset + x] = 0xFF000000;
-            }
+            self.framebuffer[fb_offset..fb_offset + SCREEN_WIDTH].fill(0xFF000000);
             return;
         }
 
+        self.rebuild_palette();
+
         // 1. Linha base com a cor de fundo (Backdrop Color = CGRAM[0])
-        let backdrop_color = self.bgr555_to_rgba(self.cgram[0]);
-        for x in 0..SCREEN_WIDTH {
-            self.framebuffer[fb_offset + x] = backdrop_color;
-        }
+        let backdrop_color = self.cgram_rgba[0];
+        self.framebuffer[fb_offset..fb_offset + SCREEN_WIDTH].fill(backdrop_color);
 
-        // 2. Renderizar camadas BG (de trás para frente: BG4 -> BG3 -> BG2 -> BG1)
+        // 2. Renderizar camadas BG e Sprites com suporte a prioridade
         let mode = self.bg_mode & 0x07;
-        if mode == 0 && (self.tm & 0x08) != 0 {
-            self.render_bg_scanline(3, y, fb_offset);
-        }
-        if mode <= 1 && (self.tm & 0x04) != 0 {
-            self.render_bg_scanline(2, y, fb_offset);
-        }
-        if (self.tm & 0x02) != 0 {
-            self.render_bg_scanline(1, y, fb_offset);
-        }
-        if (self.tm & 0x01) != 0 {
-            self.render_bg_scanline(0, y, fb_offset);
-        }
+        let bg3_top = (self.bg_mode & 0x08) != 0;
 
-        // 3. Renderizar Sprites (OBJ) se habilitado (bit 4 de TM)
-        if (self.tm & 0x10) != 0 {
-            self.render_sprites_scanline(y, fb_offset);
+        if mode == 0 {
+            if (self.tm & 0x08) != 0 { self.render_bg_scanline(3, y, fb_offset, 0); }
+            if (self.tm & 0x04) != 0 { self.render_bg_scanline(2, y, fb_offset, 0); }
+            if (self.tm & 0x10) != 0 { self.render_sprites_scanline(y, fb_offset, 0, 0); }
+            if (self.tm & 0x08) != 0 { self.render_bg_scanline(3, y, fb_offset, 1); }
+            if (self.tm & 0x04) != 0 { self.render_bg_scanline(2, y, fb_offset, 1); }
+            if (self.tm & 0x10) != 0 { self.render_sprites_scanline(y, fb_offset, 1, 1); }
+            if (self.tm & 0x02) != 0 { self.render_bg_scanline(1, y, fb_offset, 0); }
+            if (self.tm & 0x01) != 0 { self.render_bg_scanline(0, y, fb_offset, 0); }
+            if (self.tm & 0x10) != 0 { self.render_sprites_scanline(y, fb_offset, 2, 2); }
+            if (self.tm & 0x02) != 0 { self.render_bg_scanline(1, y, fb_offset, 1); }
+            if (self.tm & 0x01) != 0 { self.render_bg_scanline(0, y, fb_offset, 1); }
+            if (self.tm & 0x10) != 0 { self.render_sprites_scanline(y, fb_offset, 3, 3); }
+        } else {
+            // Mode 1 e demais modos: BG3 prio 0 -> OBJ prio 0 -> BG3 prio 1 (se !bg3_top) -> BG2/BG1 prio 0 -> OBJ prio 1 -> BG2/BG1 prio 1 -> OBJ prio 2..3 -> BG3 prio 1 (se bg3_top)
+            if mode <= 1 && (self.tm & 0x04) != 0 {
+                self.render_bg_scanline(2, y, fb_offset, 0);
+            }
+            if (self.tm & 0x10) != 0 {
+                self.render_sprites_scanline(y, fb_offset, 0, 0);
+            }
+            if mode <= 1 && !bg3_top && (self.tm & 0x04) != 0 {
+                self.render_bg_scanline(2, y, fb_offset, 1);
+            }
+            if (self.tm & 0x02) != 0 { self.render_bg_scanline(1, y, fb_offset, 0); }
+            if (self.tm & 0x01) != 0 { self.render_bg_scanline(0, y, fb_offset, 0); }
+            if (self.tm & 0x10) != 0 {
+                self.render_sprites_scanline(y, fb_offset, 1, 1);
+            }
+            if (self.tm & 0x02) != 0 { self.render_bg_scanline(1, y, fb_offset, 1); }
+            if (self.tm & 0x01) != 0 { self.render_bg_scanline(0, y, fb_offset, 1); }
+            if (self.tm & 0x10) != 0 {
+                self.render_sprites_scanline(y, fb_offset, 2, 3);
+            }
+            if mode <= 1 && bg3_top && (self.tm & 0x04) != 0 {
+                self.render_bg_scanline(2, y, fb_offset, 1);
+            }
         }
     }
 
-    fn render_bg_scanline(&mut self, bg_idx: usize, y: usize, fb_offset: usize) {
-        // Tilemap Base Address (words)
-        // No SNES, bits 7..2 de BGxSC representam múltiplos de 0x0400 words.
-        // ((sc & 0xFC) >> 2) * 0x0400 = (sc & 0xFC) << 8 words.
+    fn render_bg_scanline(&mut self, bg_idx: usize, y: usize, fb_offset: usize, target_prio: u8) {
         let sc = self.bg_sc[bg_idx];
         let tilemap_base_words = ((sc & 0xFC) as usize) << 8;
         let map_w_screens = if (sc & 0x01) != 0 { 2 } else { 1 };
         let map_h_screens = if (sc & 0x02) != 0 { 2 } else { 1 };
 
-        // Character (Tiles) Base Address em BYTES de VRAM
-        // Bits de BGxNBA representam múltiplos de 0x1000 words = 0x2000 bytes (1 << 13).
         let nba = self.bg_nba[bg_idx / 2];
         let char_base_bytes = if (bg_idx % 2) == 0 {
             ((nba & 0x0F) as usize) << 13
@@ -383,18 +432,18 @@ impl Ppu {
             (((nba >> 4) & 0x0F) as usize) << 13
         };
 
+        let tile_size_16 = (self.bg_mode & (0x10 << bg_idx)) != 0;
         let h_scroll = self.bg_hofs[bg_idx] as usize;
         let v_scroll = self.bg_vofs[bg_idx] as usize;
-        let map_pixel_w = map_w_screens * 256;
-        let map_pixel_h = map_h_screens * 256;
+        let map_pixel_w = map_w_screens * if tile_size_16 { 512 } else { 256 };
+        let map_pixel_h = map_h_screens * if tile_size_16 { 512 } else { 256 };
         let screen_y = (y + v_scroll) % map_pixel_h;
-        let tile_y = (screen_y / 8) % 32;
-        let screen_y_idx = screen_y / 256;
-        let in_tile_y = screen_y % 8;
+        let tile_shift = if tile_size_16 { 4 } else { 3 };
+        let tile_y_total = screen_y >> tile_shift;
+        let tile_y = tile_y_total & 31;
+        let screen_y_idx = tile_y_total >> 5;
+        let in_tile_y_full = screen_y & ((1 << tile_shift) - 1);
 
-        // Determina profundidade de cor:
-        // Modo 0: 2BPP para todos os BGs
-        // Modo 1: 4BPP para BG1 e BG2, 2BPP para BG3
         let bpp = match self.bg_mode & 0x07 {
             0 => 2,
             1 => if bg_idx < 2 { 4 } else { 2 },
@@ -402,82 +451,87 @@ impl Ppu {
             _ => 4,
         };
 
-        for x in 0..SCREEN_WIDTH {
+        let mut x = 0usize;
+        while x < SCREEN_WIDTH {
             let screen_x = (x + h_scroll) % map_pixel_w;
-            let tile_x = (screen_x / 8) % 32;
-            let screen_x_idx = screen_x / 256;
-            let in_tile_x = screen_x % 8;
+            let tile_x_total = screen_x >> 3;
+            let in_tile_x_start = screen_x & 7;
+            let count = (8 - in_tile_x_start).min(SCREEN_WIDTH - x);
 
+            let map_tile_x = (screen_x >> tile_shift) & 31;
+            let screen_x_idx = (screen_x >> tile_shift) >> 5;
             let screen_offset = (screen_y_idx * map_w_screens + screen_x_idx) * 0x0400;
 
-            // Entrada no Tilemap (2 bytes por tile)
-            let tile_entry_addr = ((tilemap_base_words + screen_offset + (tile_y * 32 + tile_x)) & 0x7FFF) * 2;
-            if tile_entry_addr + 1 >= self.vram.len() {
+            let tile_entry_addr = ((tilemap_base_words + screen_offset + (tile_y * 32 + map_tile_x)) & 0x7FFF) * 2;
+            let tile_data = (self.vram[tile_entry_addr + 1] as u16) << 8 | (self.vram[tile_entry_addr] as u16);
+
+            let prio = ((tile_data >> 13) & 1) as u8;
+            if prio != target_prio {
+                x += count;
                 continue;
             }
 
-            let low_byte = self.vram[tile_entry_addr] as u16;
-            let high_byte = self.vram[tile_entry_addr + 1] as u16;
-            let tile_data = (high_byte << 8) | low_byte;
-
-            let tile_num = (tile_data & 0x03FF) as usize;
+            let mut tile_num = (tile_data & 0x03FF) as usize;
             let palette_idx = ((tile_data >> 10) & 0x07) as usize;
             let v_flip = (tile_data & 0x8000) != 0;
             let h_flip = (tile_data & 0x4000) != 0;
 
+            let in_tile_y = if tile_size_16 {
+                let sub_y = if v_flip { 1 - (in_tile_y_full >> 3) } else { in_tile_y_full >> 3 };
+                let sub_x = if h_flip { 1 - ((tile_x_total) & 1) } else { (tile_x_total) & 1 };
+                tile_num = (tile_num + sub_y * 16 + sub_x) & 0x03FF;
+                in_tile_y_full & 7
+            } else {
+                in_tile_y_full
+            };
+
             let actual_tile_y = if v_flip { 7 - in_tile_y } else { in_tile_y };
-            let actual_tile_x = if h_flip { 7 - in_tile_x } else { in_tile_x };
-            let bit_shift = 7 - actual_tile_x;
+            let line_offset = actual_tile_y * 2;
 
             if bpp == 4 {
-                // Decodificação 4BPP (32 bytes por tile)
-                let tile_byte_offset = char_base_bytes + tile_num * 32;
-                let line_offset = actual_tile_y * 2;
-
+                let tile_byte_offset = (char_base_bytes + tile_num * 32) & 0xFFFF;
                 if tile_byte_offset + line_offset + 17 < self.vram.len() {
                     let p0 = self.vram[tile_byte_offset + line_offset];
                     let p1 = self.vram[tile_byte_offset + line_offset + 1];
                     let p2 = self.vram[tile_byte_offset + line_offset + 16];
                     let p3 = self.vram[tile_byte_offset + line_offset + 17];
+                    let pal_base = (palette_idx * 16) & 0xFF;
 
-                    let b0 = (p0 >> bit_shift) & 1;
-                    let b1 = (p1 >> bit_shift) & 1;
-                    let b2 = (p2 >> bit_shift) & 1;
-                    let b3 = (p3 >> bit_shift) & 1;
-
-                    let color_idx = (b3 << 3) | (b2 << 2) | (b1 << 1) | b0;
-                    if color_idx > 0 {
-                        let final_cgram_idx = (palette_idx * 16 + color_idx as usize) % 256;
-                        let bgr = self.cgram[final_cgram_idx];
-                        self.framebuffer[fb_offset + x] = self.bgr555_to_rgba(bgr);
+                    for dx in 0..count {
+                        let tx = in_tile_x_start + dx;
+                        let bit_shift = if h_flip { tx } else { 7 - tx };
+                        let color_idx = (((p3 >> bit_shift) & 1) << 3)
+                            | (((p2 >> bit_shift) & 1) << 2)
+                            | (((p1 >> bit_shift) & 1) << 1)
+                            | ((p0 >> bit_shift) & 1);
+                        if color_idx > 0 {
+                            self.framebuffer[fb_offset + x + dx] = self.cgram_rgba[(pal_base + color_idx as usize) & 0xFF];
+                        }
                     }
                 }
             } else {
-                // Decodificação 2BPP (16 bytes por tile)
-                let tile_byte_offset = char_base_bytes + tile_num * 16;
-                let line_offset = actual_tile_y * 2;
-
+                let tile_byte_offset = (char_base_bytes + tile_num * 16) & 0xFFFF;
                 if tile_byte_offset + line_offset + 1 < self.vram.len() {
                     let p0 = self.vram[tile_byte_offset + line_offset];
                     let p1 = self.vram[tile_byte_offset + line_offset + 1];
+                    let pal_base = (palette_idx * 4) & 0xFF;
 
-                    let b0 = (p0 >> bit_shift) & 1;
-                    let b1 = (p1 >> bit_shift) & 1;
-                    let color_idx = (b1 << 1) | b0;
-
-                    if color_idx > 0 {
-                        let final_cgram_idx = (palette_idx * 4 + color_idx as usize) % 256;
-                        let bgr = self.cgram[final_cgram_idx];
-                        self.framebuffer[fb_offset + x] = self.bgr555_to_rgba(bgr);
+                    for dx in 0..count {
+                        let tx = in_tile_x_start + dx;
+                        let bit_shift = if h_flip { tx } else { 7 - tx };
+                        let color_idx = (((p1 >> bit_shift) & 1) << 1) | ((p0 >> bit_shift) & 1);
+                        if color_idx > 0 {
+                            self.framebuffer[fb_offset + x + dx] = self.cgram_rgba[(pal_base + color_idx as usize) & 0xFF];
+                        }
                     }
                 }
             }
+
+            x += count;
         }
     }
 
-    fn render_sprites_scanline(&mut self, y: usize, fb_offset: usize) {
-        // Tabela OAM contém 128 sprites (4 bytes cada na tabela baixa + 2 bits cada na tabela alta)
-        // No SNES, bits 2..0 de OBSEL representam múltiplos de 0x2000 words = 0x4000 bytes.
+    fn render_sprites_scanline(&mut self, y: usize, fb_offset: usize, min_prio: u8, max_prio: u8) {
         let sprite_base_bytes = ((self.obsel & 0x07) as usize) << 14;
         let name_gap_bytes = (((self.obsel >> 3) & 0x03) as usize) << 13;
         let (small_sz, large_sz) = match (self.obsel >> 5) & 0x07 {
@@ -492,6 +546,12 @@ impl Ppu {
 
         for i in (0..128).rev() {
             let oam_idx = i * 4;
+            let attr = self.oam[oam_idx + 3];
+            let prio = (attr >> 4) & 0x03;
+            if prio < min_prio || prio > max_prio {
+                continue;
+            }
+
             let hi_byte = self.oam[512 + (i >> 2)];
             let hi_shift = (i & 3) * 2;
             let x_msb = ((hi_byte >> hi_shift) & 1) as i32;
@@ -503,55 +563,52 @@ impl Ppu {
                 spr_x -= 512;
             }
             let spr_y = ((self.oam[oam_idx + 1] as usize) + 1) & 0xFF;
-            let attr = self.oam[oam_idx + 3];
-            let tile_base = (self.oam[oam_idx + 2] as usize) | (((attr & 0x01) as usize) << 8);
 
+            let dy = (y.wrapping_sub(spr_y)) & 0xFF;
+            if dy >= spr_size {
+                continue;
+            }
+
+            let tile_base = (self.oam[oam_idx + 2] as usize) | (((attr & 0x01) as usize) << 8);
             let palette = ((attr >> 1) & 0x07) as usize + 8;
             let h_flip = (attr & 0x40) != 0;
             let v_flip = (attr & 0x80) != 0;
 
-            let dy = (y.wrapping_sub(spr_y)) & 0xFF;
-            if dy < spr_size {
-                let actual_dy = if v_flip { spr_size - 1 - dy } else { dy };
-                let sub_tile_y = actual_dy / 8;
-                let in_spr_y = actual_dy % 8;
-                let tiles_across = spr_size / 8;
+            let actual_dy = if v_flip { spr_size - 1 - dy } else { dy };
+            let sub_tile_y = actual_dy / 8;
+            let in_spr_y = actual_dy % 8;
+            let line_offset = in_spr_y * 2;
 
-                for dx in 0..spr_size {
-                    let actual_x = spr_x + (dx as i32);
-                    if actual_x >= 0 && actual_x < SCREEN_WIDTH as i32 {
-                        let actual_dx = if h_flip { spr_size - 1 - dx } else { dx };
-                        let sub_tile_x = actual_dx / 8;
-                        let in_spr_x = actual_dx % 8;
+            for dx in 0..spr_size {
+                let actual_x = spr_x + (dx as i32);
+                if actual_x >= 0 && actual_x < SCREEN_WIDTH as i32 {
+                    let actual_dx = if h_flip { spr_size - 1 - dx } else { dx };
+                    let sub_tile_x = actual_dx / 8;
+                    let in_spr_x = actual_dx % 8;
 
-                        let tile_num = (tile_base & 0x100)
-                            | (((tile_base & 0xFF) + sub_tile_y * 16 + sub_tile_x) & 0xFF);
-                        let name_table_offset = if (tile_num & 0x100) != 0 { name_gap_bytes } else { 0 };
-                        let tile_offset = (sprite_base_bytes + name_table_offset + (tile_num & 0xFF) * 32) & 0xFFFF;
-                        let line_offset = in_spr_y * 2;
+                    let tile_num = (tile_base & 0x100)
+                        | (((tile_base & 0xFF) + sub_tile_y * 16 + sub_tile_x) & 0xFF);
+                    let name_table_offset = if (tile_num & 0x100) != 0 { name_gap_bytes } else { 0 };
+                    let tile_offset = (sprite_base_bytes + name_table_offset + (tile_num & 0xFF) * 32) & 0xFFFF;
 
-                        if tile_offset + line_offset + 17 < self.vram.len() {
-                            let p0 = self.vram[tile_offset + line_offset];
-                            let p1 = self.vram[tile_offset + line_offset + 1];
-                            let p2 = self.vram[tile_offset + line_offset + 16];
-                            let p3 = self.vram[tile_offset + line_offset + 17];
+                    if tile_offset + line_offset + 17 < self.vram.len() {
+                        let p0 = self.vram[tile_offset + line_offset];
+                        let p1 = self.vram[tile_offset + line_offset + 1];
+                        let p2 = self.vram[tile_offset + line_offset + 16];
+                        let p3 = self.vram[tile_offset + line_offset + 17];
 
-                            let bit_shift = 7 - in_spr_x;
-                            let b0 = (p0 >> bit_shift) & 1;
-                            let b1 = (p1 >> bit_shift) & 1;
-                            let b2 = (p2 >> bit_shift) & 1;
-                            let b3 = (p3 >> bit_shift) & 1;
-                            let color_idx = (b3 << 3) | (b2 << 2) | (b1 << 1) | b0;
+                        let bit_shift = 7 - in_spr_x;
+                        let color_idx = (((p3 >> bit_shift) & 1) << 3)
+                            | (((p2 >> bit_shift) & 1) << 2)
+                            | (((p1 >> bit_shift) & 1) << 1)
+                            | ((p0 >> bit_shift) & 1);
 
-                            if color_idx > 0 {
-                                let cgram_idx = (palette * 16 + color_idx as usize) % 256;
-                                let bgr = self.cgram[cgram_idx];
-                                self.framebuffer[fb_offset + actual_x as usize] = self.bgr555_to_rgba(bgr);
-                            }
+                        if color_idx > 0 {
+                            let cgram_idx = (palette * 16 + color_idx as usize) & 0xFF;
+                            self.framebuffer[fb_offset + actual_x as usize] = self.cgram_rgba[cgram_idx];
                         }
                     }
                 }
-                let _ = tiles_across;
             }
         }
     }

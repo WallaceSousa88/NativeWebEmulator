@@ -1,16 +1,19 @@
 export const BUTTONS = {
-  B: 1 << 0,
-  Y: 1 << 1,
-  SELECT: 1 << 2,
-  START: 1 << 3,
-  UP: 1 << 4,
-  DOWN: 1 << 5,
-  LEFT: 1 << 6,
-  RIGHT: 1 << 7,
-  A: 1 << 8,
-  X: 1 << 9,
-  L: 1 << 10,
-  R: 1 << 11,
+  // SNES Auto-Joypad ($4218/$4219) 16-bit layout:
+  // High byte ($4219): B(15), Y(14), SELECT(13), START(12), UP(11), DOWN(10), LEFT(9), RIGHT(8)
+  // Low  byte ($4218): A(7),  X(6),  L(5),      R(4),      0..3 = 0
+  B: 1 << 15,
+  Y: 1 << 14,
+  SELECT: 1 << 13,
+  START: 1 << 12,
+  UP: 1 << 11,
+  DOWN: 1 << 10,
+  LEFT: 1 << 9,
+  RIGHT: 1 << 8,
+  A: 1 << 7,
+  X: 1 << 6,
+  L: 1 << 5,
+  R: 1 << 4,
 } as const;
 
 export class InputManager {
@@ -50,6 +53,9 @@ export class InputManager {
   constructor() {
     window.addEventListener('keydown', (e) => this.onKeyDown(e));
     window.addEventListener('keyup', (e) => this.onKeyUp(e));
+    window.addEventListener('blur', () => {
+      this.keyboardMask = 0;
+    });
 
     window.addEventListener('gamepadconnected', (e) => {
       console.log('Gamepad connected:', e.gamepad.id);
