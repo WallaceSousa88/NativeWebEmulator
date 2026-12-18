@@ -82,6 +82,11 @@ pub extern "C" fn snes_step_frame() {
 }
 
 #[no_mangle]
+pub extern "C" fn snes_reset() {
+    with_snes_mut(|s| s.reset());
+}
+
+#[no_mangle]
 pub extern "C" fn snes_get_fb_ptr() -> *const u8 {
     with_snes(|s| s.video_buffer_ptr()).unwrap_or(core::ptr::null())
 }

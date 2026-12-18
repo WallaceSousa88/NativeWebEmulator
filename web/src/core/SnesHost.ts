@@ -5,6 +5,7 @@ export interface SnesExports extends WebAssembly.Exports {
   snes_dealloc: (ptr: number, len: number) => void;
   snes_load_rom: (ptr: number, len: number) => number;
   snes_step_frame: () => void;
+  snes_reset: () => void;
   snes_get_fb_ptr: () => number;
   snes_get_fb_len: () => number;
   snes_get_width: () => number;
@@ -156,6 +157,12 @@ export class SnesHost {
 
   public isRomLoaded(): boolean {
     return this.romLoaded;
+  }
+
+  public reset(): void {
+    if (!this.romLoaded) return;
+    this.exports.snes_reset();
+    this.frameCount = 0;
   }
 
   /** Renderiza um padrão colorido no framebuffer para validar o pipeline WebGL sem ROM. */

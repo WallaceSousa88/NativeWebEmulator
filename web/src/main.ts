@@ -24,6 +24,8 @@ class EmulatorApplication {
   private selectCore: HTMLSelectElement;
   private fileRomInput: HTMLInputElement;
   private btnDemoRom: HTMLButtonElement;
+  private btnPause: HTMLButtonElement;
+  private btnReset: HTMLButtonElement;
   private btnToggleCrt: HTMLButtonElement;
   private btnToggleAudio: HTMLButtonElement;
   private btnFullscreen: HTMLButtonElement;
@@ -43,6 +45,7 @@ class EmulatorApplication {
   private snesReady: boolean = false;
   private step0Ready: boolean = false;
   private audioBootstrapped: boolean = false;
+  private isPaused: boolean = false;
 
   constructor() {
     this.canvas = document.getElementById('emulator-canvas') as HTMLCanvasElement;
@@ -51,6 +54,8 @@ class EmulatorApplication {
     this.selectCore = document.getElementById('select-core') as HTMLSelectElement;
     this.fileRomInput = document.getElementById('file-rom') as HTMLInputElement;
     this.btnDemoRom = document.getElementById('btn-demo-rom') as HTMLButtonElement;
+    this.btnPause = document.getElementById('btn-pause') as HTMLButtonElement;
+    this.btnReset = document.getElementById('btn-reset') as HTMLButtonElement;
     this.btnToggleCrt = document.getElementById('btn-toggle-crt') as HTMLButtonElement;
     this.btnToggleAudio = document.getElementById('btn-toggle-audio') as HTMLButtonElement;
     this.btnFullscreen = document.getElementById('btn-fullscreen') as HTMLButtonElement;
@@ -128,6 +133,20 @@ class EmulatorApplication {
     };
     window.addEventListener('pointerdown', bootstrapAudio, { once: true });
     window.addEventListener('keydown', bootstrapAudio, { once: true });
+
+    // Pause / Resume
+    this.btnPause.addEventListener('click', () => {
+      this.setPaused(!this.isPaused);
+    });
+
+    // Reset
+    this.btnReset.addEventListener('click', () => {
+      if (this.activeCore === 'snes' && this.snesReady && this.snesHost.isRomLoaded()) {
+        this.snesHost.reset();
+        this.setPaused(false);
+        this.accumulatorMs = 0;
+      }
+    });
 
     // Toggle CRT
     this.btnToggleCrt.addEventListener('click', () => {
@@ -210,6 +229,15 @@ class EmulatorApplication {
     });
   }
 
+  private setPaused(paused: boolean): void {
+    this.isPaused = paused;
+    this.btnPause.textContent = paused ? '▶ Continuar' : '⏸ Pausar';
+    if (!paused) {
+      this.lastTime = performance.now();
+      this.accumulatorMs = 0;
+    }
+  }
+
   public loadDemoRom(): void {
     if (!this.snesReady) {
       alert('SNES Core não está pronto.');
@@ -221,6 +249,7 @@ class EmulatorApplication {
       this.snesHost.loadRom(demoBytes);
       this.activeCore = 'snes';
       this.selectCore.value = 'snes';
+      this.setPaused(false);
       this.accumulatorMs = 0;
       this.valRomStatus.textContent = 'Demo SNES 60 FPS';
     } catch (err) {
@@ -278,6 +307,7 @@ class EmulatorApplication {
       const info = this.snesHost.loadRom(romBytes);
       this.activeCore = 'snes';
       this.selectCore.value = 'snes';
+      this.setPaused(false);
       this.accumulatorMs = 0;
       this.valRomStatus.textContent = `${displayName} (${info.romType})`;
     } catch (err) {
@@ -318,6 +348,13 @@ class EmulatorApplication {
   }
 
   private loop(now: number): void {
+    if (this.isPaused) {
+      this.lastTime = now;
+      this.fpsBadge.textContent = 'PAUSADO';
+      requestAnimationFrame((t) => this.loop(t));
+      return;
+    }
+
     const deltaMs = Math.min(now - this.lastTime, FRAME_DURATION_MS * 4);
     this.lastTime = now;
     this.accumulatorMs += deltaMs;
