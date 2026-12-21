@@ -46,6 +46,8 @@ class EmulatorApplication {
   private step0Ready: boolean = false;
   private audioBootstrapped: boolean = false;
   private isPaused: boolean = false;
+  private currentRomKey: string | null = null;
+  private lastSramSaveTime: number = 0;
 
   constructor() {
     this.canvas = document.getElementById('emulator-canvas') as HTMLCanvasElement;
@@ -227,6 +229,52 @@ class EmulatorApplication {
         document.exitFullscreen().catch((err) => console.error(err));
       }
     });
+
+    // Salva SRAM ao sair/ocultar página
+    window.addEventListener('pagehide', () => this.saveSramToStorage());
+    window.addEventListener('beforeunload', () => this.saveSramToStorage());
+  }
+
+  private saveSramToStorage(): void {
+    if (!this.currentRomKey || !this.snesHost.isRomLoaded()) return;
+    const sram = this.snesHost.getSramView();
+    if (!sram || sram.length === 0) return;
+
+    let hasData = false;
+    for (let i = 0; i < sram.length; i++) {
+      if (sram[i] !== 0) {
+        hasData = true;
+        break;
+      }
+    }
+    if (!hasData) return;
+
+    try {
+      let binary = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < sram.length; i += chunk) {
+        binary += String.fromCharCode(...sram.subarray(i, i + chunk));
+      }
+      localStorage.setItem(this.currentRomKey, btoa(binary));
+    } catch {
+      // Ignora erros de quota do localStorage
+    }
+  }
+
+  private loadSramFromStorage(romKey: string): void {
+    this.currentRomKey = romKey;
+    try {
+      const encoded = localStorage.getItem(romKey);
+      if (!encoded) return;
+      const binary = atob(encoded);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      this.snesHost.loadSram(bytes);
+    } catch {
+      // Ignora dados inválidos no localStorage
+    }
   }
 
   private setPaused(paused: boolean): void {
@@ -247,6 +295,7 @@ class EmulatorApplication {
     try {
       const demoBytes = createSnesDemoRom();
       this.snesHost.loadRom(demoBytes);
+      this.currentRomKey = null;
       this.activeCore = 'snes';
       this.selectCore.value = 'snes';
       this.setPaused(false);
@@ -305,6 +354,7 @@ class EmulatorApplication {
       }
 
       const info = this.snesHost.loadRom(romBytes);
+      this.loadSramFromStorage(`snes_sram_${displayName}_${info.sizeBytes}`);
       this.activeCore = 'snes';
       this.selectCore.value = 'snes';
       this.setPaused(false);
@@ -384,6 +434,11 @@ class EmulatorApplication {
       this.fpsUpdateTimer = now;
       this.fpsBadge.textContent = `${this.currentFps.toFixed(1)} FPS`;
       this.valInputDevice.textContent = this.inputManager.getGamepadStatus();
+    }
+
+    if (now - this.lastSramSaveTime >= 3000) {
+      this.lastSramSaveTime = now;
+      this.saveSramToStorage();
     }
 
     requestAnimationFrame((t) => this.loop(t));

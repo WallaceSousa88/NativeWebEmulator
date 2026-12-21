@@ -227,3 +227,21 @@ pub extern "C" fn snes_is_rom_loaded() -> u32 {
 pub extern "C" fn snes_read_mem(bank: u8, addr: u16) -> u8 {
     with_snes_mut(|s| s.bus.read_u8(bank, addr)).unwrap_or(0)
 }
+
+#[no_mangle]
+pub extern "C" fn snes_get_sram_ptr() -> *mut u8 {
+    with_snes_mut(|s| {
+        s.bus
+            .cartridge
+            .as_mut()
+            .filter(|c| !c.ram.is_empty())
+            .map(|c| c.ram.as_mut_ptr())
+            .unwrap_or(core::ptr::null_mut())
+    })
+    .unwrap_or(core::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn snes_get_sram_len() -> usize {
+    with_snes(|s| s.bus.cartridge.as_ref().map(|c| c.ram.len()).unwrap_or(0)).unwrap_or(0)
+}

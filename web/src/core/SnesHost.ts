@@ -28,6 +28,8 @@ export interface SnesExports extends WebAssembly.Exports {
   snes_get_last_opcode: () => number;
   snes_render_test_pattern: () => void;
   snes_is_rom_loaded: () => number;
+  snes_get_sram_ptr: () => number;
+  snes_get_sram_len: () => number;
 }
 
 export interface RomInfo {
@@ -211,6 +213,26 @@ export class SnesHost {
 
   public getMemorySizeBytes(): number {
     return this.exports.memory.buffer.byteLength;
+  }
+
+  public getSramView(): Uint8Array | null {
+    if (!this.romLoaded || !this.exports.snes_get_sram_ptr || !this.exports.snes_get_sram_len) {
+      return null;
+    }
+    const ptr = this.exports.snes_get_sram_ptr();
+    const len = this.exports.snes_get_sram_len();
+    if (ptr === 0 || len === 0 || ptr + len > this.exports.memory.buffer.byteLength) {
+      return null;
+    }
+    return new Uint8Array(this.exports.memory.buffer, ptr, len);
+  }
+
+  public loadSram(data: Uint8Array): boolean {
+    const view = this.getSramView();
+    if (!view || data.length === 0) return false;
+    const len = Math.min(view.length, data.length);
+    view.set(data.subarray(0, len));
+    return true;
   }
 
   public getCpuDebugState(): CpuDebugState {
