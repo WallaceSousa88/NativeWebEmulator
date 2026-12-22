@@ -30,9 +30,17 @@ pub struct Ppu {
     pub tm: u8,                           // $212C: Main screen layer enable (BG1-4, OBJ)
     pub ts: u8,                           // $212D: Sub screen layer enable
 
-    // Mode 7 / PPU Hardware Multiplier ($211B-$211C -> $2134-$2136)
+    // Mode 7 / PPU Hardware Multiplier ($211A-$2120 -> $2134-$2136)
+    pub m7sel: u8,
     pub m7a: i16,
     pub m7b: i8,
+    pub m7b_full: i16,
+    pub m7c: i16,
+    pub m7d: i16,
+    pub m7x: i16,
+    pub m7y: i16,
+    pub m7hofs: i16,
+    pub m7vofs: i16,
     pub m7_prev: u8,
     pub mpy_result: i32,
 }
@@ -65,8 +73,16 @@ impl Ppu {
             cgread_latch: false,
             tm: 0x1F, // Todas as camadas ligadas na Main Screen
             ts: 0,
+            m7sel: 0,
             m7a: 0,
             m7b: 0,
+            m7b_full: 0,
+            m7c: 0,
+            m7d: 0,
+            m7x: 0,
+            m7y: 0,
+            m7hofs: 0,
+            m7vofs: 0,
             m7_prev: 0,
             mpy_result: 0,
         }
@@ -97,8 +113,16 @@ impl Ppu {
         self.cgread_latch = false;
         self.tm = 0;
         self.ts = 0;
+        self.m7sel = 0;
         self.m7a = 0;
         self.m7b = 0;
+        self.m7b_full = 0;
+        self.m7c = 0;
+        self.m7d = 0;
+        self.m7x = 0;
+        self.m7y = 0;
+        self.m7hofs = 0;
+        self.m7vofs = 0;
         self.m7_prev = 0;
         self.mpy_result = 0;
     }
@@ -218,8 +242,18 @@ impl Ppu {
                 let val16 = ((val as u16) << 8) | ((self.bg_prev_write as u16) & 0xF8) | ((val as u16) & 0x07);
                 if is_v {
                     self.bg_vofs[bg] = val16;
+                    if addr == 0x210E {
+                        let raw = ((val as u16) << 8) | (self.m7_prev as u16);
+                        self.m7vofs = ((raw as i16) << 3) >> 3;
+                        self.m7_prev = val;
+                    }
                 } else {
                     self.bg_hofs[bg] = val16;
+                    if addr == 0x210D {
+                        let raw = ((val as u16) << 8) | (self.m7_prev as u16);
+                        self.m7hofs = ((raw as i16) << 3) >> 3;
+                        self.m7_prev = val;
+                    }
                 }
                 self.bg_prev_write = val;
             }
@@ -250,6 +284,9 @@ impl Ppu {
                     self.increment_vmadd();
                 }
             }
+            0x211A => {
+                self.m7sel = val;
+            }
             0x211B => {
                 // M7A (também usado para multiplicação de hardware 16x8)
                 self.m7a = (((val as u16) << 8) | (self.m7_prev as u16)) as i16;
@@ -257,10 +294,29 @@ impl Ppu {
                 self.mpy_result = (self.m7a as i32) * (self.m7b as i32);
             }
             0x211C => {
-                // M7B (8-bit signed multiplier)
+                // M7B (8-bit signed multiplier + 16-bit matrix B)
                 self.m7b = val as i8;
+                self.m7b_full = (((val as u16) << 8) | (self.m7_prev as u16)) as i16;
                 self.m7_prev = val;
                 self.mpy_result = (self.m7a as i32) * (self.m7b as i32);
+            }
+            0x211D => {
+                self.m7c = (((val as u16) << 8) | (self.m7_prev as u16)) as i16;
+                self.m7_prev = val;
+            }
+            0x211E => {
+                self.m7d = (((val as u16) << 8) | (self.m7_prev as u16)) as i16;
+                self.m7_prev = val;
+            }
+            0x211F => {
+                let raw = ((val as u16) << 8) | (self.m7_prev as u16);
+                self.m7x = ((raw as i16) << 3) >> 3;
+                self.m7_prev = val;
+            }
+            0x2120 => {
+                let raw = ((val as u16) << 8) | (self.m7_prev as u16);
+                self.m7y = ((raw as i16) << 3) >> 3;
+                self.m7_prev = val;
             }
             0x2121 => {
                 self.cgadd = val;
@@ -379,7 +435,14 @@ impl Ppu {
         let mode = self.bg_mode & 0x07;
         let bg3_top = (self.bg_mode & 0x08) != 0;
 
-        if mode == 0 {
+        if mode == 7 {
+            if (self.tm & 0x01) != 0 {
+                self.render_mode7_scanline(y, fb_offset);
+            }
+            if (self.tm & 0x10) != 0 {
+                self.render_sprites_scanline(y, fb_offset, 0, 3);
+            }
+        } else if mode == 0 {
             if (self.tm & 0x08) != 0 { self.render_bg_scanline(3, y, fb_offset, 0); }
             if (self.tm & 0x04) != 0 { self.render_bg_scanline(2, y, fb_offset, 0); }
             if (self.tm & 0x10) != 0 { self.render_sprites_scanline(y, fb_offset, 0, 0); }
@@ -415,6 +478,64 @@ impl Ppu {
             }
             if mode <= 1 && bg3_top && (self.tm & 0x04) != 0 {
                 self.render_bg_scanline(2, y, fb_offset, 1);
+            }
+        }
+    }
+
+    fn render_mode7_scanline(&mut self, y: usize, fb_offset: usize) {
+        let a = self.m7a as i32;
+        let b = self.m7b_full as i32;
+        let c = self.m7c as i32;
+        let d = self.m7d as i32;
+
+        let cx = self.m7x as i32;
+        let cy = self.m7y as i32;
+        let hofs = self.m7hofs as i32;
+        let vofs = self.m7vofs as i32;
+
+        let clip_mode = (self.m7sel >> 6) & 0x03;
+        let v_flip = (self.m7sel & 0x02) != 0;
+        let h_flip = (self.m7sel & 0x01) != 0;
+
+        let sy = if v_flip { 255 - (y as i32) } else { y as i32 };
+        let org_x = (((hofs - cx) << 8) >> 8) + cx; // 13-bit signed already
+        let _ = org_x;
+
+        // Fórmula padrão SNES Mode 7 (13-bit signed wrap)
+        let clip_13 = |v: i32| -> i32 {
+            if (v & 0x2000) != 0 { v | !0x1FFF } else { v & 0x1FFF }
+        };
+        let dx_ofs = clip_13(hofs - cx);
+        let dy_ofs = clip_13(vofs - cy);
+
+        let base_x = (cx << 8) + ((a * dx_ofs) & !0x3F) + ((b * dy_ofs) & !0x3F) + ((b * sy) & !0x3F);
+        let base_y = (cy << 8) + ((c * dx_ofs) & !0x3F) + ((d * dy_ofs) & !0x3F) + ((d * sy) & !0x3F);
+
+        for x in 0..SCREEN_WIDTH {
+            let sx = if h_flip { 255 - (x as i32) } else { x as i32 };
+            let px = (base_x + a * sx) >> 8;
+            let py = (base_y + c * sx) >> 8;
+
+            let out_of_bounds = px < 0 || px >= 1024 || py < 0 || py >= 1024;
+            if out_of_bounds && clip_mode == 2 {
+                continue;
+            }
+
+            let tile_idx = if out_of_bounds && clip_mode == 3 {
+                0usize
+            } else {
+                let wx = (px as usize) & 0x3FF;
+                let wy = (py as usize) & 0x3FF;
+                let map_x = wx >> 3;
+                let map_y = wy >> 3;
+                self.vram[((map_y * 128 + map_x) * 2) & 0xFFFF] as usize
+            };
+
+            let tx = (px as usize) & 7;
+            let ty = (py as usize) & 7;
+            let color_idx = self.vram[((tile_idx * 64 + ty * 8 + tx) * 2 + 1) & 0xFFFF] as usize;
+            if color_idx > 0 {
+                self.framebuffer[fb_offset + x] = self.cgram_rgba[color_idx];
             }
         }
     }
@@ -611,5 +732,37 @@ impl Ppu {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode7_identity_renders_tile_pixel() {
+        let mut ppu = Ppu::new();
+        ppu.write_reg(0x2100, 0x0F); // Brilho máximo, Force Blank OFF
+        ppu.write_reg(0x2105, 0x07); // Mode 7
+        ppu.write_reg(0x212C, 0x01); // BG1 ativo
+
+        // Matriz identidade: A = 1.0 (0x0100), D = 1.0 (0x0100)
+        ppu.write_reg(0x211B, 0x00);
+        ppu.write_reg(0x211B, 0x01);
+        ppu.write_reg(0x211E, 0x00);
+        ppu.write_reg(0x211E, 0x01);
+
+        // CGRAM[1] = vermelho puro (BGR555 = 0x001F)
+        ppu.write_reg(0x2121, 1);
+        ppu.write_reg(0x2122, 0x1F);
+        ppu.write_reg(0x2122, 0x00);
+
+        // Tilemap[0] = tile 2 (low byte)
+        ppu.vram[0] = 2;
+        // Tile 2 pixel (0, 0) = cor 1 (high byte)
+        ppu.vram[(2 * 64) * 2 + 1] = 1;
+
+        ppu.render_scanline(0);
+        assert_eq!(ppu.framebuffer[0], 0xFF0000FF); // R=255, G=0, B=0, A=255
     }
 }
