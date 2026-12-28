@@ -1082,16 +1082,6 @@ impl Cpu {
                 self.regs.pc = bus.read_u16(self.regs.pbr, p);
                 8
             }
-
-            // Fallback com avanço exato de bytes para opcodes não implementados:
-            // NUNCA desalinha a leitura de instruções da CPU!
-            _ => {
-                let extra = self.opcode_operand_len(op);
-                for _ in 0..extra {
-                    let _ = self.fetch_u8(bus);
-                }
-                2
-            }
         }
     }
 
@@ -1505,49 +1495,74 @@ impl Cpu {
         }
         cyc
     }
+}
 
-    /// Retorna o número de bytes de operando para qualquer opcode da 65c816.
-    /// Isso garante que instruções desconhecidas nunca desalinhem o PC.
-    fn opcode_operand_len(&self, op: u8) -> usize {
-        let m_8 = self.regs.is_m_8bit();
-        let x_8 = self.regs.is_x_8bit();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        match op {
-            // Instruções de 1 byte total (0 operandos):
-            0x18 | 0x38 | 0x58 | 0x78 | 0xB8 | 0xD8 | 0xF8 | // Flags (CLC, SEC, CLI, SEI, etc)
-            0x08 | 0x28 | 0x48 | 0x68 | 0x8B | 0xAB | 0x0B | 0x2B | 0x4B | 0xDA | 0xFA | 0x5A | 0x7A | // Stack (PHP, PLP, etc)
-            0xAA | 0x8A | 0xA8 | 0x98 | 0xBA | 0x9A | 0xBB | 0x9B | 0x5B | 0x7B | 0x1B | 0x3B | // Transfers (TAX, TXA, etc)
-            0x1A | 0x3A | 0xE8 | 0xC8 | 0xCA | 0x88 | // Incs/Decs (INA, DEA, INX, INY, DEX, DEY)
-            0xEA | 0xCB | 0xDB | 0xFB | 0xEB | 0x60 | 0x6B | 0x40 | // NOP, WAI, STP, XCE, XBA, RTS, RTL, RTI
-            0x0A | 0x4A | 0x2A | 0x6A => 0, // ASL A, LSR A, ROL A, ROR A
+    #[test]
+    fn cpu_xba_and_sep_masking() {
+        let mut cpu = Cpu::new();
+        let mut bus = Bus::new();
+        cpu.regs.e = false;
+        cpu.regs.p = 0x00; // 16-bit M and X
+        cpu.regs.a = 0x1234;
+        cpu.regs.x = 0xABCD;
+        cpu.regs.y = 0xEF01;
 
-            // Imediatos com tamanho dependente de M (A/Memória):
-            0xA9 | 0xC9 | 0x69 | 0xE9 | 0x29 | 0x09 | 0x49 | 0x89 => {
-                if m_8 { 1 } else { 2 }
-            }
+        // WRAM $00:0000: XBA ($EB), SEP #$10 ($E2 $10)
+        bus.write_u8(0, 0x0000, 0xEB);
+        bus.write_u8(0, 0x0001, 0xE2);
+        bus.write_u8(0, 0x0002, 0x10);
+        cpu.regs.pc = 0x0000;
 
-            // Imediatos com tamanho dependente de X (Registradores X/Y):
-            0xA2 | 0xE0 | 0xC0 | 0xA0 => {
-                if x_8 { 1 } else { 2 }
-            }
+        cpu.step(&mut bus);
+        assert_eq!(cpu.regs.a, 0x3412);
 
-            // Endereçamento Longo (24-bit: 3 bytes totais -> 2 de operando + 1 banco = 3 operandos):
-            0x5C | 0x22 | 0xAF | 0xBF | 0x8F | 0x9F | 0xCF | 0xDF | 0xEF | 0xFF | 0x6F | 0x7F | 0x0F | 0x1F | 0x2F | 0x3F | 0x4F | 0x5F => 3,
+        cpu.step(&mut bus);
+        assert_eq!(cpu.regs.x, 0x00CD);
+        assert_eq!(cpu.regs.y, 0x0001);
+    }
 
-            // Move block (MVN, MVP): 2 bytes de operandos (src, dst)
-            0x54 | 0x44 => 2,
+    #[test]
+    fn cpu_adc_bcd_8bit() {
+        let mut cpu = Cpu::new();
+        let mut bus = Bus::new();
+        cpu.regs.e = false;
+        cpu.regs.p = flags::M | flags::X | flags::D;
+        cpu.regs.a = 0x0015;
+        bus.write_u8(0, 0x0000, 0x69); // ADC #$27
+        bus.write_u8(0, 0x0001, 0x27);
+        cpu.regs.pc = 0x0000;
 
-            // Absoluto ou 16-bit branch/jump (2 bytes de operando):
-            0x4C | 0x6C | 0x7C | 0xDC | 0x20 | 0xFC | 0x82 | 0xF4 | 0x62 |
-            0xAD | 0xBD | 0xB9 | 0x8D | 0x9D | 0x99 | 0x9C | 0x9E |
-            0xAE | 0xBE | 0x8E | 0xAC | 0xBC | 0x8C | 0xCD | 0xDD |
-            0xD9 | 0xEC | 0xCC | 0x6D | 0x7D | 0x79 | 0xED | 0xFD |
-            0xF9 | 0x2D | 0x3D | 0x39 | 0x0D | 0x1D | 0x19 | 0x4D |
-            0x5D | 0x59 | 0x2C | 0x0C | 0x1C | 0x0E | 0x1E | 0x4E |
-            0x5E | 0x2E | 0x3E | 0x6E | 0x7E | 0xEE | 0xFE | 0xCE | 0xDE => 2,
+        cpu.step(&mut bus);
+        assert_eq!(cpu.regs.a & 0xFF, 0x42);
+        assert!(!cpu.regs.get_flag(flags::C));
+    }
 
-            // Quase todo o restante é DP / Stack Relative / Branch 8-bit (1 byte de operando):
-            _ => 1,
-        }
+    #[test]
+    fn cpu_mvn_copies_and_updates_dbr() {
+        let mut cpu = Cpu::new();
+        let mut bus = Bus::new();
+        cpu.regs.e = false;
+        cpu.regs.p = 0x00;
+        cpu.regs.a = 0x0001; // 2 bytes (A + 1)
+        cpu.regs.x = 0x0100;
+        cpu.regs.y = 0x0200;
+        bus.write_u8(0x7E, 0x0100, 0x5A);
+        bus.write_u8(0x7E, 0x0101, 0xA5);
+
+        // MVN $7F, $7E ($54 $7F $7E)
+        bus.write_u8(0, 0x0000, 0x54);
+        bus.write_u8(0, 0x0001, 0x7F);
+        bus.write_u8(0, 0x0002, 0x7E);
+        cpu.regs.pc = 0x0000;
+
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.regs.dbr, 0x7F);
+        assert_eq!(bus.read_u8(0x7F, 0x0200), 0x5A);
+        assert_eq!(bus.read_u8(0x7F, 0x0201), 0xA5);
     }
 }

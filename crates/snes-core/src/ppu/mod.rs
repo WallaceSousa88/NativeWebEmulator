@@ -270,7 +270,7 @@ impl Ppu {
             }
             0x2118 => {
                 // VMDATAL: Escreve byte baixo no VRAM
-                let byte_addr = ((self.vmadd & 0x7FFF) as usize) * 2;
+                let byte_addr = self.translated_vram_word_addr() * 2;
                 self.vram[byte_addr] = val;
                 if (self.vmain & 0x80) == 0 {
                     self.increment_vmadd();
@@ -278,7 +278,7 @@ impl Ppu {
             }
             0x2119 => {
                 // VMDATAH: Escreve byte alto no VRAM
-                let byte_addr = ((self.vmadd & 0x7FFF) as usize) * 2 + 1;
+                let byte_addr = self.translated_vram_word_addr() * 2 + 1;
                 self.vram[byte_addr] = val;
                 if (self.vmain & 0x80) != 0 {
                     self.increment_vmadd();
@@ -348,6 +348,18 @@ impl Ppu {
         }
     }
 
+    #[inline(always)]
+    fn translated_vram_word_addr(&self) -> usize {
+        let addr = self.vmadd & 0x7FFF;
+        let remapped = match (self.vmain >> 2) & 0x03 {
+            1 => (addr & 0xFF00) | ((addr & 0x00E0) >> 5) | ((addr & 0x001F) << 3),
+            2 => (addr & 0xFE00) | ((addr & 0x01C0) >> 6) | ((addr & 0x003F) << 3),
+            3 => (addr & 0xFC00) | ((addr & 0x0380) >> 7) | ((addr & 0x007F) << 3),
+            _ => addr,
+        };
+        (remapped & 0x7FFF) as usize
+    }
+
     fn increment_vmadd(&mut self) {
         let step = match self.vmain & 0x03 {
             0 => 1,
@@ -358,7 +370,7 @@ impl Ppu {
     }
 
     fn update_vram_prefetch(&mut self) {
-        let byte_addr = ((self.vmadd & 0x7FFF) as usize) * 2;
+        let byte_addr = self.translated_vram_word_addr() * 2;
         let low = self.vram[byte_addr] as u16;
         let high = self.vram[byte_addr + 1] as u16;
         self.vram_read_buffer = (high << 8) | low;
@@ -764,5 +776,15 @@ mod tests {
 
         ppu.render_scanline(0);
         assert_eq!(ppu.framebuffer[0], 0xFF0000FF); // R=255, G=0, B=0, A=255
+    }
+
+    #[test]
+    fn vmain_address_remapping_8bit() {
+        let mut ppu = Ppu::new();
+        ppu.write_reg(0x2115, 0x04); // Remap 8-bit, increment 1 on $2118
+        ppu.write_reg(0x2116, 0x01); // vmadd = 0x0001 -> remapped = 0x0008
+        ppu.write_reg(0x2117, 0x00);
+        ppu.write_reg(0x2118, 0xAB);
+        assert_eq!(ppu.vram[0x0008 * 2], 0xAB);
     }
 }
