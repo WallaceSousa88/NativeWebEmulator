@@ -580,7 +580,8 @@ impl Ppu {
         let bpp = match self.bg_mode & 0x07 {
             0 => 2,
             1 => if bg_idx < 2 { 4 } else { 2 },
-            3 | 4 => if bg_idx == 0 { 8 } else { 4 },
+            3 => if bg_idx == 0 { 8 } else { 4 },
+            4 => if bg_idx == 0 { 8 } else { 2 },
             _ => 4,
         };
 
@@ -621,7 +622,35 @@ impl Ppu {
             let actual_tile_y = if v_flip { 7 - in_tile_y } else { in_tile_y };
             let line_offset = actual_tile_y * 2;
 
-            if bpp == 4 {
+            if bpp == 8 {
+                let tile_byte_offset = (char_base_bytes + tile_num * 64) & 0xFFFF;
+                if tile_byte_offset + line_offset + 49 < self.vram.len() {
+                    let p0 = self.vram[tile_byte_offset + line_offset];
+                    let p1 = self.vram[tile_byte_offset + line_offset + 1];
+                    let p2 = self.vram[tile_byte_offset + line_offset + 16];
+                    let p3 = self.vram[tile_byte_offset + line_offset + 17];
+                    let p4 = self.vram[tile_byte_offset + line_offset + 32];
+                    let p5 = self.vram[tile_byte_offset + line_offset + 33];
+                    let p6 = self.vram[tile_byte_offset + line_offset + 48];
+                    let p7 = self.vram[tile_byte_offset + line_offset + 49];
+
+                    for dx in 0..count {
+                        let tx = in_tile_x_start + dx;
+                        let bit_shift = if h_flip { tx } else { 7 - tx };
+                        let color_idx = (((p7 >> bit_shift) & 1) << 7)
+                            | (((p6 >> bit_shift) & 1) << 6)
+                            | (((p5 >> bit_shift) & 1) << 5)
+                            | (((p4 >> bit_shift) & 1) << 4)
+                            | (((p3 >> bit_shift) & 1) << 3)
+                            | (((p2 >> bit_shift) & 1) << 2)
+                            | (((p1 >> bit_shift) & 1) << 1)
+                            | ((p0 >> bit_shift) & 1);
+                        if color_idx > 0 {
+                            self.framebuffer[fb_offset + x + dx] = self.cgram_rgba[color_idx as usize];
+                        }
+                    }
+                }
+            } else if bpp == 4 {
                 let tile_byte_offset = (char_base_bytes + tile_num * 32) & 0xFFFF;
                 if tile_byte_offset + line_offset + 17 < self.vram.len() {
                     let p0 = self.vram[tile_byte_offset + line_offset];
@@ -786,5 +815,30 @@ mod tests {
         ppu.write_reg(0x2117, 0x00);
         ppu.write_reg(0x2118, 0xAB);
         assert_eq!(ppu.vram[0x0008 * 2], 0xAB);
+    }
+
+    #[test]
+    fn mode3_8bpp_renders_tile_pixel() {
+        let mut ppu = Ppu::new();
+        ppu.write_reg(0x2100, 0x0F); // Brilho máximo
+        ppu.write_reg(0x2105, 0x03); // Mode 3 (BG1 8bpp)
+        ppu.write_reg(0x212C, 0x01); // BG1 ativo
+
+        // CGRAM[0x85] = verde puro (BGR555 = 0x03E0)
+        ppu.write_reg(0x2121, 0x85);
+        ppu.write_reg(0x2122, 0xE0);
+        ppu.write_reg(0x2122, 0x03);
+
+        // Tilemap[0] = tile 1
+        ppu.vram[0] = 1;
+        // Tile 1 (8bpp = 64 bytes/tile, offset 64) pixel (0,0) = 0x85 (bits 7, 2, 0 -> bitplanes 7, 2, 0)
+        ppu.vram[64] = 0x80;      // plane 0
+        ppu.vram[64 + 16] = 0x80; // plane 2
+        ppu.vram[64 + 48] = 0x80; // plane 6? Wait: bit 7 is plane 7 (offset 49)!
+        ppu.vram[64 + 48] = 0x00;
+        ppu.vram[64 + 49] = 0x80; // plane 7
+
+        ppu.render_scanline(0);
+        assert_eq!(ppu.framebuffer[0], 0xFF00FF00); // R=0, G=255, B=0, A=255
     }
 }
