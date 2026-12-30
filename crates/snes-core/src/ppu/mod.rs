@@ -29,6 +29,12 @@ pub struct Ppu {
     pub cgread_latch: bool,               // Toggle para leitura CGRAM ($213B)
     pub tm: u8,                           // $212C: Main screen layer enable (BG1-4, OBJ)
     pub ts: u8,                           // $212D: Sub screen layer enable
+    pub cgwsel: u8,                       // $2130: Color math control
+    pub cgadsub: u8,                      // $2131: Color math designation
+    pub coldata_r: u8,                    // $2132: Fixed color R (0..31)
+    pub coldata_g: u8,                    // $2132: Fixed color G (0..31)
+    pub coldata_b: u8,                    // $2132: Fixed color B (0..31)
+    pub main_layer: [u8; SCREEN_WIDTH],   // Camada vencedora por pixel na scanline
 
     // Mode 7 / PPU Hardware Multiplier ($211A-$2120 -> $2134-$2136)
     pub m7sel: u8,
@@ -73,6 +79,12 @@ impl Ppu {
             cgread_latch: false,
             tm: 0x1F, // Todas as camadas ligadas na Main Screen
             ts: 0,
+            cgwsel: 0,
+            cgadsub: 0,
+            coldata_r: 0,
+            coldata_g: 0,
+            coldata_b: 0,
+            main_layer: [5; SCREEN_WIDTH],
             m7sel: 0,
             m7a: 0,
             m7b: 0,
@@ -113,6 +125,12 @@ impl Ppu {
         self.cgread_latch = false;
         self.tm = 0;
         self.ts = 0;
+        self.cgwsel = 0;
+        self.cgadsub = 0;
+        self.coldata_r = 0;
+        self.coldata_g = 0;
+        self.coldata_b = 0;
+        self.main_layer.fill(5);
         self.m7sel = 0;
         self.m7a = 0;
         self.m7b = 0;
@@ -344,6 +362,18 @@ impl Ppu {
             0x212D => {
                 self.ts = val;
             }
+            0x2130 => {
+                self.cgwsel = val;
+            }
+            0x2131 => {
+                self.cgadsub = val;
+            }
+            0x2132 => {
+                let intensity = val & 0x1F;
+                if (val & 0x20) != 0 { self.coldata_r = intensity; }
+                if (val & 0x40) != 0 { self.coldata_g = intensity; }
+                if (val & 0x80) != 0 { self.coldata_b = intensity; }
+            }
             _ => {}
         }
     }
@@ -442,6 +472,7 @@ impl Ppu {
         // 1. Linha base com a cor de fundo (Backdrop Color = CGRAM[0])
         let backdrop_color = self.cgram_rgba[0];
         self.framebuffer[fb_offset..fb_offset + SCREEN_WIDTH].fill(backdrop_color);
+        self.main_layer.fill(5); // 5 = Backdrop
 
         // 2. Renderizar camadas BG e Sprites com suporte a prioridade
         let mode = self.bg_mode & 0x07;
@@ -491,6 +522,49 @@ impl Ppu {
             if mode <= 1 && bg3_top && (self.tm & 0x04) != 0 {
                 self.render_bg_scanline(2, y, fb_offset, 1);
             }
+        }
+
+        // 3. Color Math (COLDATA / CGADSUB)
+        if (self.cgadsub & 0x3F) != 0 && (self.cgwsel & 0x30) != 0x30 {
+            self.apply_color_math(fb_offset);
+        }
+    }
+
+    fn apply_color_math(&mut self, fb_offset: usize) {
+        let brightness = (self.inidisp & 0x0F) as u32;
+        if brightness == 0 {
+            return;
+        }
+        let sub_r = (((self.coldata_r as u32) * 255 / 31) * brightness) / 15;
+        let sub_g = (((self.coldata_g as u32) * 255 / 31) * brightness) / 15;
+        let sub_b = (((self.coldata_b as u32) * 255 / 31) * brightness) / 15;
+        let is_sub = (self.cgadsub & 0x80) != 0;
+        let is_half = (self.cgadsub & 0x40) != 0;
+        let mask = self.cgadsub & 0x3F;
+
+        for x in 0..SCREEN_WIDTH {
+            let layer = self.main_layer[x];
+            if layer > 5 || (mask & (1 << layer)) == 0 {
+                continue;
+            }
+            let px = self.framebuffer[fb_offset + x];
+            let mr = px & 0xFF;
+            let mg = (px >> 8) & 0xFF;
+            let mb = (px >> 16) & 0xFF;
+
+            let (mut r, mut g, mut b) = if is_sub {
+                (mr.saturating_sub(sub_r), mg.saturating_sub(sub_g), mb.saturating_sub(sub_b))
+            } else {
+                ((mr + sub_r).min(255), (mg + sub_g).min(255), (mb + sub_b).min(255))
+            };
+
+            if is_half {
+                r >>= 1;
+                g >>= 1;
+                b >>= 1;
+            }
+
+            self.framebuffer[fb_offset + x] = 0xFF000000 | (b << 16) | (g << 8) | r;
         }
     }
 
@@ -548,6 +622,7 @@ impl Ppu {
             let color_idx = self.vram[((tile_idx * 64 + ty * 8 + tx) * 2 + 1) & 0xFFFF] as usize;
             if color_idx > 0 {
                 self.framebuffer[fb_offset + x] = self.cgram_rgba[color_idx];
+                self.main_layer[x] = 0;
             }
         }
     }
@@ -647,6 +722,7 @@ impl Ppu {
                             | ((p0 >> bit_shift) & 1);
                         if color_idx > 0 {
                             self.framebuffer[fb_offset + x + dx] = self.cgram_rgba[color_idx as usize];
+                            self.main_layer[x + dx] = bg_idx as u8;
                         }
                     }
                 }
@@ -668,6 +744,7 @@ impl Ppu {
                             | ((p0 >> bit_shift) & 1);
                         if color_idx > 0 {
                             self.framebuffer[fb_offset + x + dx] = self.cgram_rgba[(pal_base + color_idx as usize) & 0xFF];
+                            self.main_layer[x + dx] = bg_idx as u8;
                         }
                     }
                 }
@@ -684,6 +761,7 @@ impl Ppu {
                         let color_idx = (((p1 >> bit_shift) & 1) << 1) | ((p0 >> bit_shift) & 1);
                         if color_idx > 0 {
                             self.framebuffer[fb_offset + x + dx] = self.cgram_rgba[(pal_base + color_idx as usize) & 0xFF];
+                            self.main_layer[x + dx] = bg_idx as u8;
                         }
                     }
                 }
@@ -768,6 +846,7 @@ impl Ppu {
                         if color_idx > 0 {
                             let cgram_idx = (palette * 16 + color_idx as usize) & 0xFF;
                             self.framebuffer[fb_offset + actual_x as usize] = self.cgram_rgba[cgram_idx];
+                            self.main_layer[actual_x as usize] = if palette >= 12 { 4 } else { 6 };
                         }
                     }
                 }
@@ -840,5 +919,25 @@ mod tests {
 
         ppu.render_scanline(0);
         assert_eq!(ppu.framebuffer[0], 0xFF00FF00); // R=0, G=255, B=0, A=255
+    }
+
+    #[test]
+    fn color_math_half_add_blends_fixed_color() {
+        let mut ppu = Ppu::new();
+        ppu.write_reg(0x2100, 0x0F); // Brilho máximo
+        ppu.write_reg(0x212C, 0x00); // Apenas Backdrop
+        // Backdrop CGRAM[0] = vermelho puro (R=255, G=0, B=0)
+        ppu.write_reg(0x2121, 0);
+        ppu.write_reg(0x2122, 0x1F);
+        ppu.write_reg(0x2122, 0x00);
+
+        // COLDATA = azul puro (B=31 -> 255)
+        ppu.write_reg(0x2132, 0x80 | 31);
+        // CGADSUB = half add (0x40) no Backdrop (0x20)
+        ppu.write_reg(0x2131, 0x60);
+
+        ppu.render_scanline(0);
+        // (255 + 0)/2 = 127 (0x7F), G = 0, B = (0 + 255)/2 = 127 (0x7F)
+        assert_eq!(ppu.framebuffer[0], 0xFF7F007F);
     }
 }
