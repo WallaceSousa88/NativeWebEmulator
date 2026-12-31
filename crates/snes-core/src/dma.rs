@@ -8,6 +8,7 @@ pub struct DmaChannel {
     pub hdma_bank: u8,    // $43x7 DASBx
     pub a2_addr: u16,     // $43x8-$43x9 A2AxL/H
     pub line_counter: u8, // $43xA NTRLx
+    pub do_transfer: bool,
 }
 
 impl DmaChannel {
@@ -21,6 +22,7 @@ impl DmaChannel {
             hdma_bank: 0xFF,
             a2_addr: 0xFFFF,
             line_counter: 0xFF,
+            do_transfer: false,
         }
     }
 }

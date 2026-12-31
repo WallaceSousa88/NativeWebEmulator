@@ -473,6 +473,7 @@ impl Bus {
             let count = self.read_u8(bank, addr);
             self.dma[ch].a2_addr = addr.wrapping_add(1);
             self.dma[ch].line_counter = count;
+            self.dma[ch].do_transfer = count != 0;
             if (self.dma[ch].control & 0x40) != 0 && count != 0 {
                 let ind_addr = self.read_u16(bank, self.dma[ch].a2_addr);
                 self.dma[ch].a2_addr = self.dma[ch].a2_addr.wrapping_add(2);
@@ -490,7 +491,7 @@ impl Bus {
             if lc == 0 {
                 continue;
             }
-            let do_transfer = (lc & 0x80) != 0 || (lc & 0x7F) == lc;
+            let do_transfer = self.dma[ch].do_transfer;
             let control = self.dma[ch].control;
             let indirect = (control & 0x40) != 0;
             let mode = control & 0x07;
@@ -533,6 +534,7 @@ impl Bus {
                 let next_lc = self.read_u8(bank, addr);
                 self.dma[ch].a2_addr = addr.wrapping_add(1);
                 self.dma[ch].line_counter = next_lc;
+                self.dma[ch].do_transfer = next_lc != 0;
                 if indirect && next_lc != 0 {
                     let ind_addr = self.read_u16(bank, self.dma[ch].a2_addr);
                     self.dma[ch].a2_addr = self.dma[ch].a2_addr.wrapping_add(2);
@@ -540,7 +542,59 @@ impl Bus {
                 }
             } else {
                 self.dma[ch].line_counter = (lc & 0x80) | new_lc;
+                self.dma[ch].do_transfer = (lc & 0x80) != 0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdma_non_repeat_transfers_only_on_first_line() {
+        let mut bus = Bus::new();
+        // Tabela direta em WRAM ($7E:0000):
+        // 0x03 (não-repeat, 3 linhas): transfere 0x05 na linha 0 e mantém nas linhas 1 e 2
+        // 0x82 (repeat, 2 linhas): transfere 0x0A na linha 3 e 0x0B na linha 4
+        // 0x00: fim da tabela
+        let table = [0x03, 0x05, 0x82, 0x0A, 0x0B, 0x00];
+        bus.wram[..table.len()].copy_from_slice(&table);
+
+        bus.dma[0].control = 0x00; // Direto, 1 byte por transferência
+        bus.dma[0].dest_reg = 0x00; // $2100 INIDISP
+        bus.dma[0].src_bank = 0x7E;
+        bus.dma[0].src_addr = 0x0000;
+        bus.hdmaen = 0x01;
+
+        bus.init_hdma();
+
+        // Linha 0: transfere 0x05
+        bus.step_hdma();
+        assert_eq!(bus.ppu.inidisp, 0x05);
+        assert_eq!(bus.dma[0].a2_addr, 0x0002);
+
+        // Linhas 1 e 2: não-repeat não deve transferir novamente nem avançar o ponteiro
+        bus.ppu.inidisp = 0x00;
+        bus.step_hdma();
+        assert_eq!(bus.ppu.inidisp, 0x00);
+        assert_eq!(bus.dma[0].a2_addr, 0x0002);
+
+        bus.step_hdma();
+        assert_eq!(bus.ppu.inidisp, 0x00);
+        assert_eq!(bus.dma[0].a2_addr, 0x0003); // Leu próximo cabeçalho 0x82
+
+        // Linhas 3 e 4: repeat transfere 0x0A e 0x0B
+        bus.step_hdma();
+        assert_eq!(bus.ppu.inidisp, 0x0A);
+        bus.step_hdma();
+        assert_eq!(bus.ppu.inidisp, 0x0B);
+        assert_eq!(bus.dma[0].line_counter, 0x00);
+
+        // Linha 5: encerrado
+        bus.step_hdma();
+        assert_eq!(bus.ppu.inidisp, 0x0B);
+        assert_eq!(bus.dma[0].a2_addr, 0x0006);
     }
 }
