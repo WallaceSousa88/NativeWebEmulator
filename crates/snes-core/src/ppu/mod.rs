@@ -21,6 +21,7 @@ pub struct Ppu {
     pub bg_hofs: [u16; 4],                // Scroll horizontal BG1-4
     pub bg_vofs: [u16; 4],                // Scroll vertical BG1-4
     pub bg_prev_write: u8,                // Toggle para scroll 16-bit
+    pub bg_hofs_prev: u8,                 // Latch de 3 bits para scroll horizontal (BGnHOFS)
     pub vmain: u8,                        // $2115: Incremento e controle do VRAM
     pub vmadd: u16,                       // $2116-$2117: Ponteiro de endereço VRAM (word)
     pub vram_read_buffer: u16,            // Prefetch buffer para leitura do VRAM
@@ -71,6 +72,7 @@ impl Ppu {
             bg_hofs: [0; 4],
             bg_vofs: [0; 4],
             bg_prev_write: 0,
+            bg_hofs_prev: 0,
             vmain: 0,
             vmadd: 0,
             vram_read_buffer: 0,
@@ -117,6 +119,7 @@ impl Ppu {
         self.bg_hofs = [0; 4];
         self.bg_vofs = [0; 4];
         self.bg_prev_write = 0;
+        self.bg_hofs_prev = 0;
         self.vmain = 0;
         self.vmadd = 0;
         self.vram_read_buffer = 0;
@@ -257,8 +260,8 @@ impl Ppu {
             0x210D..=0x2114 => {
                 let bg = ((addr - 0x210D) >> 1) as usize;
                 let is_v = ((addr - 0x210D) & 1) == 1;
-                let val16 = ((val as u16) << 8) | ((self.bg_prev_write as u16) & 0xF8) | ((val as u16) & 0x07);
                 if is_v {
+                    let val16 = (((val as u16) << 8) | (self.bg_prev_write as u16)) & 0x03FF;
                     self.bg_vofs[bg] = val16;
                     if addr == 0x210E {
                         let raw = ((val as u16) << 8) | (self.m7_prev as u16);
@@ -266,7 +269,12 @@ impl Ppu {
                         self.m7_prev = val;
                     }
                 } else {
+                    let val16 = (((val as u16) << 8)
+                        | ((self.bg_prev_write as u16) & 0xF8)
+                        | ((self.bg_hofs_prev as u16) & 0x07))
+                        & 0x03FF;
                     self.bg_hofs[bg] = val16;
+                    self.bg_hofs_prev = val & 0x07;
                     if addr == 0x210D {
                         let raw = ((val as u16) << 8) | (self.m7_prev as u16);
                         self.m7hofs = ((raw as i16) << 3) >> 3;
@@ -939,5 +947,28 @@ mod tests {
         ppu.render_scanline(0);
         // (255 + 0)/2 = 127 (0x7F), G = 0, B = (0 + 255)/2 = 127 (0x7F)
         assert_eq!(ppu.framebuffer[0], 0xFF7F007F);
+    }
+
+    #[test]
+    fn bg_scroll_preserves_fine_low_bits() {
+        let mut ppu = Ppu::new();
+
+        // BG1HOFS = $0125 (bits baixos = 5)
+        ppu.write_reg(0x210D, 0x25);
+        ppu.write_reg(0x210D, 0x01);
+        assert_eq!(ppu.bg_hofs[0], 0x0125);
+
+        // BG1VOFS = $0003 (bits baixos = 3, não devem ser zerados)
+        ppu.write_reg(0x210E, 0x03);
+        ppu.write_reg(0x210E, 0x00);
+        assert_eq!(ppu.bg_vofs[0], 0x0003);
+
+        // Bits acima de 10-bit são ignorados (0x03FF)
+        ppu.write_reg(0x210D, 0xFF);
+        ppu.write_reg(0x210D, 0xFF);
+        assert_eq!(ppu.bg_hofs[0], 0x03FF);
+        ppu.write_reg(0x210E, 0xFF);
+        ppu.write_reg(0x210E, 0xFF);
+        assert_eq!(ppu.bg_vofs[0], 0x03FF);
     }
 }
